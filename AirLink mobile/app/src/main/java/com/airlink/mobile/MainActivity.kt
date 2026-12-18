@@ -2,8 +2,11 @@ package com.airlink.mobile
 
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -33,6 +36,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -88,6 +95,9 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var lastSentText: String? = null
 
+    private val pendingShareUriState = mutableStateOf<Uri?>(null)
+    private val pendingCameraPromptState = mutableStateOf(false)
+
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -95,6 +105,50 @@ class MainActivity : ComponentActivity() {
             viewModel.startScreenCapture(result.resultCode, result.data!!)
         } else {
             Log.w(TAG, "Screen capture permission declined by user")
+        }
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            com.airlink.mobile.streaming.ContinuityCameraManager.start(this)
+        } else {
+            Log.w(TAG, "CAMERA permission declined by user")
+        }
+    }
+
+    private val audioProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            viewModel.startAudioCapture(result.resultCode, result.data!!)
+        } else {
+            com.airlink.mobile.network.AirLinkWebSocketManager.sendAudioStreamStopped()
+        }
+    }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val mpManager = getSystemService(MediaProjectionManager::class.java)
+            audioProjectionLauncher.launch(mpManager.createScreenCaptureIntent())
+        } else {
+            com.airlink.mobile.network.AirLinkWebSocketManager.sendAudioStreamStopped()
+        }
+    }
+
+    private fun promptAudioCapture() {
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            val mpManager = getSystemService(MediaProjectionManager::class.java)
+            audioProjectionLauncher.launch(mpManager.createScreenCaptureIntent())
+        } else {
+            audioPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -156,12 +210,29 @@ class MainActivity : ComponentActivity() {
             lastReceivedText = text
         }
         viewModel.onConnectionLostCallback = {
+            pendingCameraPromptState.value = false
+            com.airlink.mobile.streaming.ContinuityCameraManager.stop()
+            viewModel.stopAudioCapture()
             if (::clipboard.isInitialized) {
                 clipboard.removePrimaryClipChangedListener(clipboardListener)
             }
         }
+        viewModel.onStartCameraRequested = {
+            pendingCameraPromptState.value = true
+        }
+        viewModel.onStopCameraRequested = {
+            pendingCameraPromptState.value = false
+            com.airlink.mobile.streaming.ContinuityCameraManager.stop()
+        }
+        viewModel.onFlipCameraRequested = {
+            com.airlink.mobile.streaming.ContinuityCameraManager.flip(this)
+        }
+        viewModel.onStartAudioStreamRequested = {
+            promptAudioCapture()
+        }
 
         clipboard = getSystemService(ClipboardManager::class.java)
+        handleShareIntent(intent)
         callAndSmsPermissionsLauncher.launch(
             arrayOf(
                 android.Manifest.permission.READ_PHONE_STATE,
@@ -201,9 +272,51 @@ class MainActivity : ComponentActivity() {
             AirLinkTheme {
                 AirLinkScreen(
                     viewModel = viewModel,
+                    pendingShareUri = pendingShareUriState.value,
+                    onPendingShareConsumed = { pendingShareUriState.value = null },
+                    showCameraPrompt = pendingCameraPromptState.value,
+                    onAllowCamera = {
+                        pendingCameraPromptState.value = false
+                        if (com.airlink.mobile.streaming.ContinuityCameraManager.hasCameraPermission(this@MainActivity)) {
+                            com.airlink.mobile.streaming.ContinuityCameraManager.start(this@MainActivity)
+                        } else {
+                            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+                        }
+                    },
+                    onDeclineCamera = {
+                        pendingCameraPromptState.value = false
+                    },
                     onRequestMirroring = ::promptScreenCapture,
                     onRequestCallPermissions = ::requestCallPermissions
                 )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        if (streamUri != null) {
+            pendingShareUriState.value = streamUri
+            return
+        }
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        if (!sharedText.isNullOrEmpty()) {
+            if (sharedText.startsWith("http://") || sharedText.startsWith("https://")) {
+                com.airlink.mobile.network.AirLinkWebSocketManager.sendHandoffUrl(sharedText)
+            } else {
+                viewModel.sendClipboardImmediately(sharedText)
             }
         }
     }
@@ -247,6 +360,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AirLinkScreen(
     viewModel: AirLinkViewModel,
+    pendingShareUri: Uri? = null,
+    onPendingShareConsumed: () -> Unit = {},
+    showCameraPrompt: Boolean = false,
+    onAllowCamera: () -> Unit = {},
+    onDeclineCamera: () -> Unit = {},
     onRequestMirroring: () -> Unit,
     onRequestCallPermissions: () -> Unit
 ) {
@@ -263,6 +381,33 @@ fun AirLinkScreen(
     val callHandlingPermissionsGranted by viewModel.callHandlingPermissionsGranted.collectAsStateWithLifecycle()
 
     val isTouchInjectionEnabled = AirLinkAccessibilityService.isPermissionGranted(context)
+    val prefs = remember { context.getSharedPreferences("airlink_prefs", Context.MODE_PRIVATE) }
+    var hasCompletedWelcome by remember {
+        mutableStateOf(
+            prefs.getBoolean("has_completed_welcome", false) &&
+                com.airlink.mobile.crypto.AirLinkAccountManager.hasAccount(context)
+        )
+    }
+    var isAppUnlocked by remember { mutableStateOf(false) }
+
+    if (!hasCompletedWelcome || !com.airlink.mobile.crypto.AirLinkAccountManager.hasAccount(context)) {
+        com.airlink.mobile.ui.AirLinkWelcomeScreen(
+            onContinue = {
+                prefs.edit().putBoolean("has_completed_welcome", true).apply()
+                hasCompletedWelcome = true
+                isAppUnlocked = true
+                viewModel.restartDiscovery()
+            }
+        )
+        return
+    }
+
+    if (!isAppUnlocked && connectionState !is ConnectionState.Connected) {
+        com.airlink.mobile.ui.AirLinkLockScreen(
+            onUnlocked = { isAppUnlocked = true }
+        )
+        return
+    }
 
     when (connectionState) {
         is ConnectionState.Connected -> {
@@ -276,6 +421,11 @@ fun AirLinkScreen(
                 callHandlingPermissionsGranted = callHandlingPermissionsGranted,
                 isTouchInjectionEnabled = isTouchInjectionEnabled,
                 isPhoneRinging = isPhoneRinging,
+                initialPortalUri = pendingShareUri,
+                onInitialPortalConsumed = onPendingShareConsumed,
+                showCameraPrompt = showCameraPrompt,
+                onAllowCamera = onAllowCamera,
+                onDeclineCamera = onDeclineCamera,
                 onStartMirroring = onRequestMirroring,
                 onStopMirroring = viewModel::stopScreenCapture,
                 onStopRinging = viewModel::stopRinging,
@@ -287,7 +437,17 @@ fun AirLinkScreen(
         else -> {
             com.airlink.mobile.ui.ScanningScreen(
                 discoveredDevices = discoveredDevices,
-                onPairClicked = viewModel::connectToDevice,
+                onPairClicked = { device ->
+                    com.airlink.mobile.crypto.AirLinkAccountManager.authenticateBiometrics(
+                        context = context,
+                        title = "Pair with ${device.name}",
+                        subtitle = "Confirm with Biometrics"
+                    ) { ok ->
+                        if (ok) {
+                            viewModel.connectToDevice(device)
+                        }
+                    }
+                },
                 isPhoneRinging = isPhoneRinging,
                 onStopRinging = viewModel::stopRinging
             )

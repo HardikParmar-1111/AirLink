@@ -17,14 +17,18 @@ import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.airlink.mobile.accessibility.AirLinkAccessibilityService
+import com.airlink.mobile.crypto.AirLinkAccountManager
 import com.airlink.mobile.crypto.AirLinkCrypto
 import com.airlink.mobile.notifications.AirLinkNotificationListener
 import com.airlink.mobile.ringer.PhoneRingerManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -62,11 +66,18 @@ class AirLinkWebSocketManager(
     private val socketRef = AtomicReference<WebSocket?>(null)
     private val crypto = AirLinkCrypto()
 
+    @Volatile private var lastHost: String? = null
+    @Volatile private var lastPort: Int = DEFAULT_PORT
+    @Volatile private var shouldAutoReconnect: Boolean = false
+    @Volatile private var reconnectAttempts: Int = 0
+    private var keepaliveJob: Job? = null
+    private var reconnectJob: Job? = null
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(8, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -78,6 +89,11 @@ class AirLinkWebSocketManager(
 
     var onStartMirroringRequested: (() -> Unit)? = null
     var onStopMirroringRequested: (() -> Unit)? = null
+    var onStartCameraRequested: (() -> Unit)? = null
+    var onStopCameraRequested: (() -> Unit)? = null
+    var onFlipCameraRequested: (() -> Unit)? = null
+    var onStartAudioStreamRequested: (() -> Unit)? = null
+    var onStopAudioStreamRequested: (() -> Unit)? = null
     var onPairingAccepted: (() -> Unit)? = null
     var onConnectionLost: (() -> Unit)? = null
 
@@ -140,7 +156,17 @@ class AirLinkWebSocketManager(
     }
 
     fun connect(host: String, port: Int = DEFAULT_PORT) {
+        lastHost = host
+        lastPort = port
+        shouldAutoReconnect = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        connectInternal(host, port)
+    }
+
+    private fun connectInternal(host: String, port: Int) {
         scope.launch {
+            stopKeepalive()
             disconnectInternal(userInitiated = false)
             crypto.clearKey()
             _connectionState.value = ConnectionState.Connecting
@@ -166,10 +192,51 @@ class AirLinkWebSocketManager(
     }
 
     fun disconnect() {
+        shouldAutoReconnect = false
+        reconnectAttempts = 0
+        reconnectJob?.cancel()
+        reconnectJob = null
+        stopKeepalive()
+        com.airlink.mobile.accessibility.AirLinkAccessibilityService.ucExit()
+        com.airlink.mobile.streaming.AudioCaptureService.stop(context)
+        send("{\"type\":\"disconnect\"}")
         scope.launch {
             disconnectInternal(userInitiated = true)
             crypto.clearKey()
             _connectionState.value = ConnectionState.Disconnected
+        }
+    }
+
+    private fun startKeepalive() {
+        keepaliveJob?.cancel()
+        keepaliveJob = scope.launch {
+            while (isActive) {
+                delay(20_000L)
+                if (_connectionState.value is ConnectionState.Connected) {
+                    val ping = JSONObject().apply { put("type", "ping") }.toString()
+                    send(ping)
+                }
+            }
+        }
+    }
+
+    private fun stopKeepalive() {
+        keepaliveJob?.cancel()
+        keepaliveJob = null
+    }
+
+    private fun scheduleReconnectIfNeeded() {
+        val host = lastHost ?: return
+        if (!shouldAutoReconnect) return
+        if (reconnectJob?.isActive == true) return
+        val delayMs = minOf(30_000L, 2_000L shl minOf(reconnectAttempts, 4))
+        reconnectAttempts++
+        Log.d(TAG, "Scheduling auto-reconnect #$reconnectAttempts to $host:$lastPort in ${delayMs}ms")
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            if (shouldAutoReconnect && _connectionState.value !is ConnectionState.Connected) {
+                connectInternal(host, lastPort)
+            }
         }
     }
 
@@ -333,9 +400,12 @@ class AirLinkWebSocketManager(
                 var writtenFile: File? = null
                 var mediaStoreUri: Uri? = null
 
-                // Attempt writing directly to Environment.DIRECTORY_DOWNLOADS
+                // Attempt writing directly to Environment.DIRECTORY_DOWNLOADS/AirLink
                 try {
-                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    val downloadsDir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "AirLink"
+                    )
                     if (!downloadsDir.exists()) {
                         downloadsDir.mkdirs()
                     }
@@ -360,7 +430,7 @@ class AirLinkWebSocketManager(
                 if (!saved && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val contentValues = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/AirLink")
                     }
                     val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
                     if (uri != null) {
@@ -461,10 +531,15 @@ class AirLinkWebSocketManager(
                 val bStatus = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
                 val bCharging = bStatus == android.os.BatteryManager.BATTERY_STATUS_CHARGING || bStatus == android.os.BatteryManager.BATTERY_STATUS_FULL
 
+                val accountProofPair = AirLinkAccountManager.createAccountProof(context, deviceId)
                 val pairingRequest = JSONObject().apply {
                     put("type", "pairing_request")
                     put("deviceName", android.os.Build.MODEL)
                     put("deviceId", deviceId)
+                    if (accountProofPair != null) {
+                        put("accountTimestamp", accountProofPair.first)
+                        put("accountProof", accountProofPair.second)
+                    }
                     if (bPct >= 0) {
                         put("level", bPct)
                         put("batteryLevel", bPct)
@@ -522,7 +597,13 @@ class AirLinkWebSocketManager(
                     "pairing_accepted" -> {
                         Log.d(TAG, "Pairing accepted by Mac, establishing AES-256-GCM symmetric key")
                         crypto.establishKeyFromHandshake(json, getOrCreateDeviceId())
+                        if (json.has("accountSecret")) {
+                            AirLinkAccountManager.saveAccountSecret(context, json.optString("accountSecret"))
+                        }
+                        reconnectAttempts = 0
                         _connectionState.value = ConnectionState.Connected
+                        startKeepalive()
+                        AirLinkNotificationListener.syncCurrentMedia(force = true)
                         try {
                             callManager.startListening()
                         } catch (t: Throwable) {
@@ -534,6 +615,8 @@ class AirLinkWebSocketManager(
                     }
                     "pairing_rejected" -> {
                         Log.d(TAG, "Pairing rejected by Mac")
+                        shouldAutoReconnect = false
+                        stopKeepalive()
                         disconnectInternal(userInitiated = true)
                         crypto.clearKey()
                         _connectionState.value = ConnectionState.Disconnected
@@ -580,6 +663,107 @@ class AirLinkWebSocketManager(
                         com.airlink.mobile.accessibility.AirLinkAccessibilityService.isTouchInjectionAllowed = false
                         scope.launch(Dispatchers.Main) {
                             onStopMirroringRequested?.invoke()
+                        }
+                    }
+                    "start_camera" -> {
+                        Log.d(TAG, "Received start_camera request from Mac")
+                        scope.launch(Dispatchers.Main) {
+                            onStartCameraRequested?.invoke()
+                        }
+                    }
+                    "stop_camera" -> {
+                        Log.d(TAG, "Received stop_camera request from Mac")
+                        scope.launch(Dispatchers.Main) {
+                            onStopCameraRequested?.invoke()
+                        }
+                    }
+                    "flip_camera" -> {
+                        Log.d(TAG, "Received flip_camera request from Mac")
+                        scope.launch(Dispatchers.Main) {
+                            onFlipCameraRequested?.invoke()
+                        }
+                    }
+                    "start_audio_stream" -> {
+                        Log.d(TAG, "Received start_audio_stream request from Mac")
+                        AirLinkNotificationListener.syncCurrentMedia(force = true)
+                        scope.launch(Dispatchers.Main) {
+                            onStartAudioStreamRequested?.invoke()
+                        }
+                    }
+                    "stop_audio_stream" -> {
+                        Log.d(TAG, "Received stop_audio_stream request from Mac")
+                        scope.launch(Dispatchers.Main) {
+                            onStopAudioStreamRequested?.invoke()
+                        }
+                    }
+                    "media_control" -> {
+                        val command = json.optString("command")
+                        if (command.isNotEmpty()) {
+                            Log.d(TAG, "Received media_control from Mac: $command")
+                            AirLinkNotificationListener.executeMediaControl(command)
+                        }
+                    }
+                    "uc_enter" -> {
+                        val edge = json.optString("edge", "left")
+                        val normY = json.optDouble("y", 0.5).toFloat()
+                        val started = AirLinkAccessibilityService.ucEnter(edge, normY) {
+                            val exitPayload = JSONObject().apply {
+                                put("type", "uc_exit")
+                                put("edge", edge)
+                                put("y", normY.toDouble())
+                            }.toString()
+                            send(exitPayload)
+                        }
+                        if (!started) {
+                            val exitPayload = JSONObject().apply {
+                                put("type", "uc_exit")
+                                put("edge", edge)
+                                put("y", normY.toDouble())
+                            }.toString()
+                            send(exitPayload)
+                            scope.launch(Dispatchers.Main) {
+                                Toast.makeText(context, "Enable AirLink in Settings → Accessibility for Cursor", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    "uc_move" -> {
+                        val dx = json.optDouble("dx", 0.0).toFloat()
+                        val dy = json.optDouble("dy", 0.0).toFloat()
+                        AirLinkAccessibilityService.ucMove(dx, dy) { exitEdge, exitY ->
+                            val exitPayload = JSONObject().apply {
+                                put("type", "uc_exit")
+                                put("edge", exitEdge)
+                                put("y", exitY.toDouble())
+                            }.toString()
+                            send(exitPayload)
+                        }
+                    }
+                    "uc_click" -> {
+                        val button = json.optString("button", "left")
+                        val clickAction = json.optString("action", "up")
+                        AirLinkAccessibilityService.ucClick(button, clickAction)
+                    }
+                    "uc_scroll" -> {
+                        val dx = json.optDouble("dx", 0.0).toFloat()
+                        val dy = json.optDouble("dy", 0.0).toFloat()
+                        AirLinkAccessibilityService.ucScroll(dx, dy)
+                    }
+                    "uc_exit" -> {
+                        AirLinkAccessibilityService.ucExit()
+                    }
+                    "open_url", "handoff_url" -> {
+                        val url = json.optString("url").ifEmpty { json.optString("data") }.trim()
+                        if (url.startsWith("http://") || url.startsWith("https://")) {
+                            scope.launch(Dispatchers.Main) {
+                                try {
+                                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(viewIntent)
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "Failed to open handoff URL: ${t.message}")
+                                }
+                            }
                         }
                     }
                     "ring_phone", "ring", "find_my_phone", "find_phone" -> {
@@ -681,6 +865,12 @@ class AirLinkWebSocketManager(
                             saveFileToDownloads(fileName, fileData)
                         }
                     }
+                    "clipboard_image" -> {
+                        val b64 = json.optString("data").ifEmpty { json.optString("image") }
+                        if (b64.isNotEmpty()) {
+                            saveFileToDownloads("airlink_clipboard_${System.currentTimeMillis()}.jpg", b64)
+                        }
+                    }
                     "clipboard" -> {
                         val clipData = when {
                             json.has("data") -> json.getString("data")
@@ -726,22 +916,28 @@ class AirLinkWebSocketManager(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             Log.d(TAG, "WebSocket Closed: $code $reason")
+            stopKeepalive()
             socketRef.compareAndSet(webSocket, null)
             crypto.clearKey()
             _connectionState.value = ConnectionState.Disconnected
             scope.launch(Dispatchers.Main) {
                 onConnectionLost?.invoke()
+            }
+            if (code != 1000) {
+                scheduleReconnectIfNeeded()
             }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             Log.e(TAG, "WebSocket Failure (network drop/server closed): ${t.message}", t)
+            stopKeepalive()
             socketRef.compareAndSet(webSocket, null)
             crypto.clearKey()
             _connectionState.value = ConnectionState.Disconnected
             scope.launch(Dispatchers.Main) {
                 onConnectionLost?.invoke()
             }
+            scheduleReconnectIfNeeded()
         }
     }
 
@@ -789,6 +985,102 @@ class AirLinkWebSocketManager(
 
         fun sendPayload(payload: String): Boolean {
             return instance?.send(payload) ?: false
+        }
+
+        fun sendPortalPrepare(fileName: String? = null): Boolean {
+            val payload = JSONObject().apply {
+                put("type", "portal_prepare")
+                if (!fileName.isNullOrEmpty()) {
+                    put("fileName", fileName)
+                }
+            }.toString()
+            return instance?.send(payload) ?: false
+        }
+
+        fun sendPortalCancel(): Boolean {
+            val payload = JSONObject().apply {
+                put("type", "portal_cancel")
+            }.toString()
+            return instance?.send(payload) ?: false
+        }
+
+        fun sendHandoffUrl(url: String): Boolean {
+            val payload = JSONObject().apply {
+                put("type", "handoff_url")
+                put("url", url)
+            }.toString()
+            return instance?.send(payload) ?: false
+        }
+
+        fun sendCameraFrame(base64: String): Boolean {
+            val mgr = instance ?: return false
+            val socket = mgr.socketRef.get() ?: return false
+            if (mgr._connectionState.value !is ConnectionState.Connected) return false
+            if (socket.queueSize() > 192 * 1024) return false
+            val payload = JSONObject().apply {
+                put("type", "camera_frame")
+                put("data", base64)
+            }.toString()
+            return mgr.send(payload)
+        }
+
+        fun sendNowPlaying(title: String, artist: String, appName: String, isPlaying: Boolean = true, artworkBase64: String? = null): Boolean {
+            val payload = JSONObject().apply {
+                put("type", "now_playing")
+                put("title", title)
+                put("artist", artist)
+                put("appName", appName)
+                put("isPlaying", isPlaying)
+                if (!artworkBase64.isNullOrEmpty()) {
+                    put("artwork", artworkBase64)
+                }
+            }.toString()
+            return instance?.send(payload) ?: false
+        }
+
+        fun sendAudioFrame(base64: String): Boolean {
+            val mgr = instance ?: return false
+            val socket = mgr.socketRef.get() ?: return false
+            if (mgr._connectionState.value !is ConnectionState.Connected) return false
+            if (socket.queueSize() > 128 * 1024) return false
+            val payload = JSONObject().apply {
+                put("type", "audio_frame")
+                put("data", base64)
+            }.toString()
+            return mgr.send(payload)
+        }
+
+        fun sendAudioStreamStopped(): Boolean {
+            val payload = JSONObject().apply {
+                put("type", "audio_stream_stopped")
+            }.toString()
+            return instance?.send(payload) ?: false
+        }
+
+        suspend fun sendFileUri(context: Context, uri: Uri): Boolean = withContext(Dispatchers.IO) {
+            try {
+                val resolver = context.contentResolver
+                var displayName = "airlink_file"
+                resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            displayName = cursor.getString(idx) ?: displayName
+                        }
+                    }
+                }
+                val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext false
+                val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val payload = JSONObject().apply {
+                    put("type", "file")
+                    put("fileName", displayName)
+                    put("fileData", base64)
+                }.toString()
+                instance?.send(payload) ?: false
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to send file URI: ${t.message}", t)
+                false
+            }
         }
     }
 }

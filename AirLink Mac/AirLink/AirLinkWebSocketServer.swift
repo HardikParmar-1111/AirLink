@@ -7,7 +7,9 @@
 //
 
 import AppKit
+import CommonCrypto
 import Foundation
+import LocalAuthentication
 import Network
 import UserNotifications
 import CryptoKit
@@ -23,6 +25,9 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 	private var bonjourService: NetService?
 	private var connections: [ObjectIdentifier: NWConnection] = [:]
 	private var connectionLastSeen: [ObjectIdentifier: Date] = [:]
+	private var discoveryWindowTimer: DispatchWorkItem?
+	private var txtRefreshTimer: DispatchSourceTimer?
+	private(set) var isOpenForDiscovery: Bool = false
 	private var heartbeatTimer: DispatchSourceTimer?
 	/// Most recently ready Android WebSocket. Dropped files go here directly.
 	private var activeConnection: NWConnection?
@@ -119,9 +124,15 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 			let service = NetService(domain: "local.", type: Self.bonjourType, name: hostName, port: port)
 			service.delegate = self
 			service.includesPeerToPeer = true
+			if let tagData = AirLinkAccountManager.shared.currentAccountTag().data(using: .utf8),
+			   let openData = (self.isOpenForDiscovery ? "1" : "0").data(using: .utf8) {
+				let txtData = NetService.data(fromTXTRecord: ["accountTag": tagData, "open": openData])
+				service.setTXTRecord(txtData)
+			}
 			service.schedule(in: .main, forMode: .common)
 			service.publish()
 			self.bonjourService = service
+			self.startTxtRefreshTimerIfNeeded()
 			print("AirLink WebSocket: advertising Bonjour service \(Self.bonjourType) as \"\(hostName)\" on port \(port)")
 			fflush(stdout)
 		}
@@ -189,10 +200,29 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 		}
 	}
 
+	func disconnectAllClients() {
+		queue.async { [weak self] in
+			guard let self else { return }
+			for conn in self.connections.values {
+				conn.cancel()
+			}
+			self.connections.removeAll()
+			self.activeConnection = nil
+			self.stopHeartbeat()
+			self.handleAllClientsDisconnected()
+		}
+	}
+
 	private func handleAllClientsDisconnected() {
+		let prevName = connectedDeviceName
 		connectedDeviceName = nil
 		connectedDeviceIP = nil
 		AirLinkSecurityManager.shared.clearActiveKey()
+		if let prevName, !prevName.isEmpty {
+			DispatchQueue.main.async {
+				AirLinkModel.shared.logSecurityEvent(title: "Session Disconnected", detail: prevName, isAlert: false)
+			}
+		}
 
 		DispatchQueue.main.async {
 			// 1. Close mirroring window safely without crashing and reset mirroring state
@@ -204,6 +234,15 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 			AirLinkModel.shared.connectedDeviceIP = nil
 			AirLinkModel.shared.batteryLevel = nil
 			AirLinkModel.shared.isBatteryCharging = false
+			AirLinkModel.shared.nowPlayingTitle = nil
+			AirLinkModel.shared.nowPlayingArtist = nil
+			AirLinkModel.shared.nowPlayingApp = nil
+			AirLinkModel.shared.nowPlayingArtwork = nil
+			AirLinkModel.shared.isMediaPlaying = false
+			AirLinkModel.shared.isMacAudioEnabled = false
+			MacAudioPlayer.shared.stop()
+			AirLinkNotchDropManager.shared.updateMusicPlaybackState(isPlaying: false)
+			UniversalControlManager.shared.exitRemote(edge: "left", normalizedY: 0.5, notifyAndroid: false)
 			AirLinkModel.shared.activeTransferStatus = "Disconnected"
 			AirLinkModel.shared.isScanning = true
 			AppDelegate.shared?.updateConnectedDevice(name: nil)
@@ -222,13 +261,13 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 		queue.async { [weak self] in
 			guard let self = self, self.heartbeatTimer == nil else { return }
 			let timer = DispatchSource.makeTimerSource(queue: self.queue)
-			timer.schedule(deadline: .now() + 5.0, repeating: 5.0)
+			timer.schedule(deadline: .now() + 15.0, repeating: 15.0)
 			timer.setEventHandler { [weak self] in
 				self?.sendHeartbeatPing()
 			}
 			timer.resume()
 			self.heartbeatTimer = timer
-			print("AirLink Heartbeat: Started 5s keepalive timer")
+			print("AirLink Heartbeat: Started 15s keepalive timer (60s idle timeout)")
 			fflush(stdout)
 		}
 	}
@@ -246,8 +285,8 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 		let context = NWConnection.ContentContext(identifier: "pingContext", metadata: [metadata])
 
 		for (id, connection) in connections {
-			if let lastSeen = connectionLastSeen[id], now.timeIntervalSince(lastSeen) > 10.0 {
-				print("AirLink Heartbeat: Timeout (10s with no pong/activity) on connection, force-closing ghost connection")
+			if let lastSeen = connectionLastSeen[id], now.timeIntervalSince(lastSeen) > 60.0 {
+				print("AirLink Heartbeat: Timeout (60s with no pong/activity) on connection, force-closing ghost connection")
 				fflush(stdout)
 				handleDisconnect(for: connection, reason: "Heartbeat timeout")
 				continue
@@ -358,6 +397,9 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 		}
 	}
 
+	private var lastLowBatteryAlerted = false
+	private var lastFullBatteryAlerted = false
+
 	private func parseAndApplyBattery(from json: [String: Any]) {
 		let rawLevel = json["level"]
 			?? json["battery"]
@@ -400,7 +442,45 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 				AirLinkModel.shared.batteryLevel = clamped
 				AirLinkModel.shared.isBatteryCharging = isCharging
 			}
+
+			if clamped <= 15 && !isCharging && !lastLowBatteryAlerted {
+				lastLowBatteryAlerted = true
+				DispatchQueue.main.async {
+					AirLinkNotchDropManager.shared.triggerReceivedFeedback(
+						title: "Phone Battery Low (\(clamped)%)",
+						subtitle: self.connectedDeviceName ?? "Android Phone"
+					)
+				}
+			} else if clamped > 20 {
+				lastLowBatteryAlerted = false
+			}
+
+			if clamped == 100 && isCharging && !lastFullBatteryAlerted {
+				lastFullBatteryAlerted = true
+				DispatchQueue.main.async {
+					AirLinkNotchDropManager.shared.triggerReceivedFeedback(
+						title: "Phone Fully Charged (100%)",
+						subtitle: self.connectedDeviceName ?? "Android Phone"
+					)
+				}
+			} else if clamped < 95 {
+				lastFullBatteryAlerted = false
+			}
 		}
+	}
+
+	/// Extracts a 4-8 digit OTP/verification code when notification text indicates a security code.
+	private func extractOTPCode(from text: String) -> String? {
+		let lower = text.lowercased()
+		let keywords = ["otp", "code", "verification", "verify", "passcode", "pin", "2fa", "security code"]
+		guard keywords.contains(where: { lower.contains($0) }) else { return nil }
+		guard let regex = try? NSRegularExpression(pattern: "\\b(\\d{4,8})\\b") else { return nil }
+		let range = NSRange(text.startIndex..., in: text)
+		if let match = regex.firstMatch(in: text, range: range),
+		   let codeRange = Range(match.range(at: 1), in: text) {
+			return String(text[codeRange])
+		}
+		return nil
 	}
 
 	private func handleIncomingNotification(from json: [String: Any]) {
@@ -456,17 +536,16 @@ final class AirLinkWebSocketServer: NSObject, NetServiceDelegate {
 
 		showSystemNotification(title: rawTitle, subtitle: subTitle, body: rawBody, key: notifKey, canReply: canReply)
 
+		let otpCode = extractOTPCode(from: "\(rawTitle) \(rawBody)")
+		if let otpCode {
+			AirLinkClipboardManager.shared.applyRemoteClipboard(text: otpCode)
+			print("AirLink OTP: Auto-copied verification code '\(otpCode)' to Mac clipboard")
+			fflush(stdout)
+		}
+
 		DispatchQueue.main.async {
-			if canReply, let notifKey, !notifKey.isEmpty {
-				IncomingNotificationAlertController.shared.present(
-					appName: appName ?? subTitle ?? "",
-					title: rawTitle,
-					body: rawBody,
-					key: notifKey
-				)
-			}
 			AirLinkNotchDropManager.shared.triggerReceivedFeedback(
-				title: rawTitle,
+				title: otpCode != nil ? "OTP Copied: \(otpCode!)" : rawTitle,
 				subtitle: rawBody.isEmpty ? (subTitle ?? "Notification") : rawBody
 			)
 			AppDelegate.shared?.flashMenuBarIcon()
@@ -650,6 +729,52 @@ struct IncomingCallPayload: Codable {
 			// Generate or retrieve persistent 256-bit AES shared key
 			let keyResult = AirLinkSecurityManager.shared.getOrCreateKey(for: deviceId)
 
+			// Step 1: Check cryptographic AirLink Account proof (Auto-Trust + Intrusion Detection)
+			if let accountProof = json["accountProof"] as? String, !accountProof.isEmpty {
+				let ts = (json["accountTimestamp"] as? Int64)
+					?? (json["accountTimestamp"] as? NSNumber)?.int64Value
+					?? 0
+				if AirLinkAccountManager.shared.verifyAccountProof(deviceId: deviceId, timestamp: ts, proofHex: accountProof) {
+					print("AirLink Account: Verified cryptographic proof from '\(deviceName)' (\(deviceId)). Requesting Touch ID / Mac Password.")
+					fflush(stdout)
+					AirLinkAccountManager.shared.authenticateWithBiometrics(reason: "Approve AirLink connection from \(deviceName)") { [weak self, weak connection] ok in
+						guard let self = self else { return }
+						if ok {
+							AirLinkPairingManager.shared.trustDevice(id: deviceId, name: deviceName)
+							self.connectedDeviceName = deviceName
+							DispatchQueue.main.async {
+								AirLinkModel.shared.connectedDeviceName = deviceName
+								AppDelegate.shared?.updateConnectedDevice(name: deviceName)
+							}
+							if let connection = connection {
+								self.sendPairingResponse(
+									accepted: true,
+									to: connection,
+									sharedKeyBase64: keyResult.base64,
+									accountSecretBase64: AirLinkAccountManager.shared.accountSecretBase64
+								)
+							}
+						} else if let connection = connection {
+							self.sendPairingResponse(accepted: false, to: connection)
+							self.handleDisconnect(for: connection, reason: "Biometric approval cancelled")
+						}
+					}
+					return
+				} else {
+					print("AirLink Security ALERT: Invalid accountProof from '\(deviceName)' (\(deviceId)) — blocking connection!")
+					fflush(stdout)
+					DispatchQueue.main.async {
+						AirLinkNotchDropManager.shared.triggerReceivedFeedback(
+							title: "Security Alert",
+							subtitle: "Blocked unauthorized: \(deviceName)"
+						)
+					}
+					self.sendPairingResponse(accepted: false, to: connection)
+					self.handleDisconnect(for: connection, reason: "Invalid AirLink account proof")
+					return
+				}
+			}
+
 			// Step 2: Check Known Devices in UserDefaults
 			if AirLinkPairingManager.shared.isDeviceTrusted(id: deviceId) {
 				print("AirLink Pairing: Device '\(deviceName)' (\(deviceId)) is trusted. Auto-accepting with AES-256-GCM.")
@@ -659,28 +784,55 @@ struct IncomingCallPayload: Codable {
 					AirLinkModel.shared.connectedDeviceName = deviceName
 					AppDelegate.shared?.updateConnectedDevice(name: deviceName)
 				}
-				self.sendPairingResponse(accepted: true, to: connection, sharedKeyBase64: keyResult.base64)
+				self.sendPairingResponse(
+					accepted: true,
+					to: connection,
+					sharedKeyBase64: keyResult.base64,
+					accountSecretBase64: AirLinkAccountManager.shared.accountSecretBase64
+				)
 				return
 			}
 
-			// Step 3: Prompt User via Notch UI
-			print("AirLink Pairing: Unknown device '\(deviceName)' (\(deviceId)). Requesting Notch approval.")
+			// Step 3: Strict Room Isolation — only show Notch prompt if Mac is in 60s Guest/Link window
+			guard self.isOpenForDiscovery else {
+				print("AirLink Security: Ignoring unauthenticated pairing_request from '\(deviceName)' (60s discovery window is closed)")
+				fflush(stdout)
+				self.sendPairingResponse(accepted: false, to: connection)
+				self.handleDisconnect(for: connection, reason: "Discovery window closed")
+				return
+			}
+
+			print("AirLink Pairing: 60s window open — requesting Notch + Touch ID approval for '\(deviceName)' (\(deviceId)).")
 			fflush(stdout)
 			AirLinkNotchDropManager.shared.showPairingPrompt(
 				deviceName: deviceName,
 				deviceId: deviceId,
 				onAccept: { [weak self, weak connection] in
 					guard let self = self else { return }
-					print("AirLink Pairing: User accepted '\(deviceName)' (id: \(deviceId))")
-					fflush(stdout)
-					AirLinkPairingManager.shared.trustDevice(id: deviceId)
-					self.connectedDeviceName = deviceName
-					DispatchQueue.main.async {
-						AirLinkModel.shared.connectedDeviceName = deviceName
-						AppDelegate.shared?.updateConnectedDevice(name: deviceName)
-					}
-					if let connection = connection {
-						self.sendPairingResponse(accepted: true, to: connection, sharedKeyBase64: keyResult.base64)
+					AirLinkAccountManager.shared.authenticateWithBiometrics(reason: "Link \(deviceName) to AirLink") { ok in
+						guard ok else {
+							if let connection = connection {
+								self.sendPairingResponse(accepted: false, to: connection)
+								self.handleDisconnect(for: connection, reason: "Biometric approval cancelled")
+							}
+							return
+						}
+						print("AirLink Pairing: User accepted '\(deviceName)' (id: \(deviceId))")
+						fflush(stdout)
+						AirLinkPairingManager.shared.trustDevice(id: deviceId, name: deviceName)
+						self.connectedDeviceName = deviceName
+						DispatchQueue.main.async {
+							AirLinkModel.shared.connectedDeviceName = deviceName
+							AppDelegate.shared?.updateConnectedDevice(name: deviceName)
+						}
+						if let connection = connection {
+							self.sendPairingResponse(
+								accepted: true,
+								to: connection,
+								sharedKeyBase64: keyResult.base64,
+								accountSecretBase64: AirLinkAccountManager.shared.accountSecretBase64
+							)
+						}
 					}
 				},
 				onDecline: { [weak self, weak connection] in
@@ -739,6 +891,17 @@ struct IncomingCallPayload: Codable {
 				print("AirLink Router: 'clipboard' message missing valid string 'data': \(json)")
 			}
 
+		case "portal_prepare":
+			let fileName = (json["fileName"] as? String) ?? (json["filename"] as? String)
+			DispatchQueue.main.async {
+				AirLinkPortalOverlayManager.shared.showPrepare(fileName: fileName)
+			}
+
+		case "portal_cancel":
+			DispatchQueue.main.async {
+				AirLinkPortalOverlayManager.shared.hide()
+			}
+
 		case "file":
 			let filename = (json["fileName"] as? String)
 				?? (json["filename"] as? String)
@@ -748,6 +911,10 @@ struct IncomingCallPayload: Codable {
 			if let base64Str, let fileData = Data(base64Encoded: base64Str) {
 				saveIncomingFile(filename: filename, data: fileData)
 				DispatchQueue.main.async {
+					AirLinkPortalOverlayManager.shared.triggerLaunch(
+						fileName: filename,
+						fileData: fileData
+					)
 					AirLinkNotchDropManager.shared.triggerReceivedFeedback(
 						title: "Received from Android",
 						subtitle: filename
@@ -840,8 +1007,92 @@ struct IncomingCallPayload: Codable {
 		case "notification", "incoming_notification", "android_notification", "remote_notification":
 			handleIncomingNotification(from: json)
 
+		case "clipboard_image":
+			if let base64 = (json["data"] as? String) ?? (json["image"] as? String),
+			   !base64.isEmpty {
+				AirLinkClipboardManager.shared.applyRemoteClipboardImage(base64: base64)
+				DispatchQueue.main.async {
+					AirLinkNotchDropManager.shared.triggerReceivedFeedback(
+						title: "Image Copied",
+						subtitle: "Ready to paste (Cmd+V)"
+					)
+				}
+			}
+
+		case "now_playing":
+			let trackTitle = (json["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+			let artist = (json["artist"] as? String) ?? (json["appName"] as? String) ?? "Android Media"
+			let appName = json["appName"] as? String
+			let isPlaying = (json["isPlaying"] as? Bool) ?? !trackTitle.isEmpty
+			let artworkImage: NSImage? = {
+				if let b64 = json["artwork"] as? String, !b64.isEmpty, let data = Data(base64Encoded: b64) {
+					return NSImage(data: data)
+				}
+				return nil
+			}()
+			DispatchQueue.main.async {
+				if trackTitle.isEmpty {
+					AirLinkModel.shared.nowPlayingTitle = nil
+					AirLinkModel.shared.nowPlayingArtist = nil
+					AirLinkModel.shared.nowPlayingApp = nil
+					AirLinkModel.shared.nowPlayingArtwork = nil
+					AirLinkModel.shared.isMediaPlaying = false
+				} else {
+					AirLinkModel.shared.nowPlayingTitle = trackTitle
+					AirLinkModel.shared.nowPlayingArtist = artist
+					AirLinkModel.shared.nowPlayingApp = appName
+					if let artworkImage {
+						AirLinkModel.shared.nowPlayingArtwork = artworkImage
+					}
+					AirLinkModel.shared.isMediaPlaying = isPlaying
+				}
+			}
+
+		case "audio_frame":
+			if let pcmData = (json["data"] as? String) ?? (json["pcm"] as? String), !pcmData.isEmpty {
+				MacAudioPlayer.shared.enqueuePCM(base64: pcmData)
+			}
+
+		case "audio_stream_stopped":
+			DispatchQueue.main.async {
+				AirLinkModel.shared.isMacAudioEnabled = false
+				MacAudioPlayer.shared.stop()
+				AirLinkNotchDropManager.shared.updateMusicPlaybackState(isPlaying: false)
+			}
+
+		case "uc_exit":
+			let edge = (json["edge"] as? String) ?? "left"
+			let normY = (json["y"] as? Double) ?? 0.5
+			UniversalControlManager.shared.exitRemote(edge: edge, normalizedY: normY, notifyAndroid: false)
+
+		case "disconnect", "client_disconnect":
+			disconnectAllClients()
+
+		case "handoff_url", "open_url":
+			if let urlString = (json["url"] as? String) ?? (json["data"] as? String),
+			   let url = URL(string: urlString),
+			   let scheme = url.scheme?.lowercased(),
+			   scheme == "http" || scheme == "https" {
+				DispatchQueue.main.async {
+					NSWorkspace.shared.open(url)
+					AirLinkNotchDropManager.shared.triggerReceivedFeedback(
+						title: "Opened Link",
+						subtitle: url.host ?? urlString
+					)
+				}
+			}
+
 		case "battery", "battery_status", "battery_info":
 			parseAndApplyBattery(from: json)
+
+		case "camera_frame":
+			let frameData = (json["data"] as? String)
+				?? (json["frame"] as? String)
+			if let frameData, !frameData.isEmpty {
+				DispatchQueue.global(qos: .userInteractive).async {
+					ContinuityCameraModel.shared.applyFrame(base64: frameData)
+				}
+			}
 
 		case "frame", "video_frame", "screen_frame", "mirror_frame":
 			let frameData = (json["data"] as? String)
@@ -918,9 +1169,12 @@ struct IncomingCallPayload: Codable {
 	}
 
 	private func saveIncomingFile(filename: String, data: Data) {
+		let folderPath = UserDefaults.standard.string(forKey: "AirLinkSaveFolderPath")
+			?? (FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")).appendingPathComponent("AirLink").path
 		DispatchQueue.global(qos: .userInitiated).async {
-			let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
-			var destinationURL = downloadsURL.appendingPathComponent(filename)
+			let folderURL = URL(fileURLWithPath: folderPath)
+			try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+			var destinationURL = folderURL.appendingPathComponent(filename)
 
 			// Avoid collision
 			var counter = 1
@@ -928,7 +1182,7 @@ struct IncomingCallPayload: Codable {
 			let ext = (filename as NSString).pathExtension
 			while FileManager.default.fileExists(atPath: destinationURL.path) {
 				let newName = ext.isEmpty ? "\(stem)_\(counter)" : "\(stem)_\(counter).\(ext)"
-				destinationURL = downloadsURL.appendingPathComponent(newName)
+				destinationURL = folderURL.appendingPathComponent(newName)
 				counter += 1
 			}
 
@@ -940,7 +1194,7 @@ struct IncomingCallPayload: Codable {
 						RecentTransferItem(
 							id: UUID(),
 							title: "Received: \(destinationURL.lastPathComponent)",
-							subtitle: "Saved to Downloads",
+							subtitle: "Saved to \(folderURL.lastPathComponent)",
 							timestamp: Date()
 						),
 						at: 0
@@ -970,8 +1224,10 @@ struct IncomingCallPayload: Codable {
 		queue.async { [weak self] in
 			guard let self = self else { return }
 			let clientCount = self.connections.count
-			print("AirLink WebSocket: Dispatching message to \(clientCount) connected client(s): \(json)")
-			fflush(stdout)
+			if !json.contains("\"uc_move\"") {
+				print("AirLink WebSocket: Dispatching message to \(clientCount) connected client(s): \(json)")
+				fflush(stdout)
+			}
 			for connection in self.connections.values {
 				connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self, weak connection] error in
 					if let error = error {
@@ -1095,12 +1351,23 @@ struct IncomingCallPayload: Codable {
 	}
 
 	// MARK: - Pairing Response Sender with AES Key Exchange
-	func sendPairingResponse(accepted: Bool, to connection: NWConnection, sharedKeyBase64: String? = nil) {
+	func sendPairingResponse(accepted: Bool, to connection: NWConnection, sharedKeyBase64: String? = nil, accountSecretBase64: String? = nil) {
 		let type = accepted ? "pairing_accepted" : "pairing_rejected"
+		let devName = self.connectedDeviceName ?? "Android Device"
+		DispatchQueue.main.async {
+			AirLinkModel.shared.logSecurityEvent(
+				title: accepted ? "Session Connected" : "Connection Declined",
+				detail: accepted ? "\(devName) • E2EE AES-256" : "Blocked or declined pairing attempt",
+				isAlert: !accepted
+			)
+		}
 		var payload: [String: Any] = ["type": type]
 		if accepted, let key = sharedKeyBase64 {
 			payload["key"] = key
 			payload["encryption"] = "AES-256-GCM"
+		}
+		if accepted, let secret = accountSecretBase64 {
+			payload["accountSecret"] = secret
 		}
 		guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
 		let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
@@ -1120,19 +1387,239 @@ struct IncomingCallPayload: Codable {
 		print("AirLink WebSocket: Bonjour service stopped")
 		fflush(stdout)
 	}
+
+	func openDiscoveryWindowFor60s(onExpire: (() -> Void)? = nil) {
+		DispatchQueue.main.async { [weak self] in
+			guard let self = self else { return }
+			self.discoveryWindowTimer?.cancel()
+			self.isOpenForDiscovery = true
+			self.refreshBonjourAccountTag()
+			print("AirLink Discovery: Opened 60s Guest/New-Device visibility window")
+			fflush(stdout)
+			let work = DispatchWorkItem { [weak self] in
+				self?.closeDiscoveryWindow()
+				onExpire?()
+			}
+			self.discoveryWindowTimer = work
+			DispatchQueue.main.asyncAfter(deadline: .now() + 60.0, execute: work)
+		}
+	}
+
+	func closeDiscoveryWindow() {
+		DispatchQueue.main.async { [weak self] in
+			guard let self = self else { return }
+			self.discoveryWindowTimer?.cancel()
+			self.discoveryWindowTimer = nil
+			self.isOpenForDiscovery = false
+			self.refreshBonjourAccountTag()
+			print("AirLink Discovery: Closed Guest/New-Device visibility window")
+			fflush(stdout)
+		}
+	}
+
+	private func startTxtRefreshTimerIfNeeded() {
+		guard txtRefreshTimer == nil else { return }
+		let timer = DispatchSource.makeTimerSource(queue: .main)
+		timer.schedule(deadline: .now() + 60.0, repeating: 60.0)
+		timer.setEventHandler { [weak self] in
+			self?.refreshBonjourAccountTag()
+		}
+		timer.resume()
+		txtRefreshTimer = timer
+	}
+
+	func refreshBonjourAccountTag() {
+		DispatchQueue.main.async { [weak self] in
+			guard let self = self, let service = self.bonjourService else { return }
+			if let tagData = AirLinkAccountManager.shared.currentAccountTag().data(using: .utf8),
+			   let openData = (self.isOpenForDiscovery ? "1" : "0").data(using: .utf8) {
+				let txtData = NetService.data(fromTXTRecord: ["accountTag": tagData, "open": openData])
+				service.setTXTRecord(txtData)
+			}
+		}
+	}
+}
+
+// MARK: - Zero-Knowledge AirLink Account Manager (Phase 1)
+final class AirLinkAccountManager {
+	static let shared = AirLinkAccountManager()
+	private let accountSecretDefaultsKey = "AirLinkAccountMasterSecret"
+	private let accountNameDefaultsKey = "AirLinkAccountDisplayName"
+	private let accountUsernameDefaultsKey = "AirLinkAccountUsername"
+
+	private init() {}
+
+	var hasAccount: Bool {
+		guard let user = UserDefaults.standard.string(forKey: accountUsernameDefaultsKey),
+		      !user.isEmpty,
+		      let existing = UserDefaults.standard.string(forKey: accountSecretDefaultsKey),
+		      Data(base64Encoded: existing)?.count == 32 else {
+			return false
+		}
+		return true
+	}
+
+	var accountName: String {
+		get { UserDefaults.standard.string(forKey: accountNameDefaultsKey) ?? (Host.current().localizedName ?? "My Mac") }
+		set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: accountNameDefaultsKey) }
+	}
+
+	var accountUsername: String {
+		get { UserDefaults.standard.string(forKey: accountUsernameDefaultsKey) ?? "" }
+		set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), forKey: accountUsernameDefaultsKey) }
+	}
+
+	func signOut() {
+		UserDefaults.standard.removeObject(forKey: accountSecretDefaultsKey)
+		UserDefaults.standard.removeObject(forKey: accountUsernameDefaultsKey)
+		UserDefaults.standard.removeObject(forKey: accountNameDefaultsKey)
+		AirLinkWebSocketServer.shared.refreshBonjourAccountTag()
+	}
+
+	var accountSecretBase64: String {
+		if let existing = UserDefaults.standard.string(forKey: accountSecretDefaultsKey),
+		   Data(base64Encoded: existing)?.count == 32 {
+			return existing
+		}
+		let key = SymmetricKey(size: .bits256)
+		let b64 = key.withUnsafeBytes { Data($0).base64EncodedString() }
+		UserDefaults.standard.set(b64, forKey: accountSecretDefaultsKey)
+		return b64
+	}
+
+	var accountFingerprint: String {
+		guard let data = Data(base64Encoded: accountSecretBase64) else { return "AL-0000-0000" }
+		let digest = SHA256.hash(data: data)
+		let hex = digest.prefix(4).map { String(format: "%02X", $0) }.joined()
+		let part1 = hex.prefix(4)
+		let part2 = hex.suffix(4)
+		return "AL-\(part1)-\(part2)"
+	}
+
+	@discardableResult
+	func regenerateAccount() -> String {
+		let key = SymmetricKey(size: .bits256)
+		let b64 = key.withUnsafeBytes { Data($0).base64EncodedString() }
+		UserDefaults.standard.set(b64, forKey: accountSecretDefaultsKey)
+		AirLinkWebSocketServer.shared.refreshBonjourAccountTag()
+		return b64
+	}
+
+	func importAccountSecret(_ base64: String) -> Bool {
+		let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard let data = Data(base64Encoded: trimmed), data.count == 32 else { return false }
+		UserDefaults.standard.set(trimmed, forKey: accountSecretDefaultsKey)
+		AirLinkWebSocketServer.shared.refreshBonjourAccountTag()
+		return true
+	}
+
+	/// Derives deterministic 256-bit account secret from Username/Email + Password using PBKDF2-HMAC-SHA256 (100,000 rounds),
+	/// gated by Touch ID / Mac Password. Display Name is per-device; same Username/Email + Password matches Mac & Android!
+	func signInOrCreateAccount(displayName: String, username: String, password: String, completion: @escaping (Bool) -> Void) {
+		let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		let cleanDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !cleanUser.isEmpty, !password.isEmpty else {
+			completion(false)
+			return
+		}
+		authenticateWithBiometrics(reason: "Verify your identity for AirLink Account '\(cleanUser)'") { [weak self] ok in
+			guard ok, let self = self else {
+				completion(false)
+				return
+			}
+			let salt = Data("AirLink-v1:\(cleanUser)".utf8)
+			let passwordData = Data(password.utf8)
+			var derived = Data(count: 32)
+			let status = derived.withUnsafeMutableBytes { derivedBytes in
+				salt.withUnsafeBytes { saltBytes in
+					passwordData.withUnsafeBytes { passBytes in
+						CCKeyDerivationPBKDF(
+							CCPBKDFAlgorithm(kCCPBKDF2),
+							passBytes.bindMemory(to: Int8.self).baseAddress,
+							passwordData.count,
+							saltBytes.bindMemory(to: UInt8.self).baseAddress,
+							salt.count,
+							CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+							100_000,
+							derivedBytes.bindMemory(to: UInt8.self).baseAddress,
+							32
+						)
+					}
+				}
+			}
+			guard status == kCCSuccess else {
+				completion(false)
+				return
+			}
+			self.accountUsername = cleanUser
+			self.accountName = cleanDisplay.isEmpty ? cleanUser : cleanDisplay
+			UserDefaults.standard.set(derived.base64EncodedString(), forKey: self.accountSecretDefaultsKey)
+			AirLinkWebSocketServer.shared.refreshBonjourAccountTag()
+			completion(true)
+		}
+	}
+
+	/// Prompts Touch ID (with automatic Mac Password fallback if biometrics aren't available or fail).
+	func authenticateWithBiometrics(reason: String, completion: @escaping (Bool) -> Void) {
+		let context = LAContext()
+		var error: NSError?
+		if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+			context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+				DispatchQueue.main.async {
+					completion(success)
+				}
+			}
+		} else {
+			DispatchQueue.main.async {
+				completion(true)
+			}
+		}
+	}
+
+	private var symmetricKey: SymmetricKey? {
+		guard let data = Data(base64Encoded: accountSecretBase64) else { return nil }
+		return SymmetricKey(data: data)
+	}
+
+	/// Rotating 5-minute HMAC tag for private mDNS discovery without leaking identity.
+	func currentAccountTag() -> String {
+		guard let key = symmetricKey else { return "" }
+		let bucket = Int64(Date().timeIntervalSince1970) / 300
+		let msg = Data("\(bucket)".utf8)
+		let mac = HMAC<SHA256>.authenticationCode(for: msg, using: key)
+		return mac.prefix(8).map { String(format: "%02x", $0) }.joined()
+	}
+
+	/// Verifies HMAC-SHA256(accountSecret, "\(deviceId):\(timestamp)") within +/- 120s.
+	func verifyAccountProof(deviceId: String, timestamp: Int64, proofHex: String) -> Bool {
+		guard let key = symmetricKey else { return false }
+		let now = Int64(Date().timeIntervalSince1970)
+		guard abs(now - timestamp) <= 120 else { return false }
+		let msg = Data("\(deviceId):\(timestamp)".utf8)
+		let expected = HMAC<SHA256>.authenticationCode(for: msg, using: key)
+		let expectedHex = expected.map { String(format: "%02x", $0) }.joined()
+		return expectedHex.lowercased() == proofHex.lowercased()
+	}
 }
 
 // MARK: - Pairing & Trusted Devices Manager
 final class AirLinkPairingManager {
 	static let shared = AirLinkPairingManager()
 	private let trustedDevicesKey = "AirLinkTrustedDeviceIds"
+	private let trustedNamesKey = "AirLinkTrustedDeviceNames"
 
 	func isDeviceTrusted(id: String) -> Bool {
 		let trusted = UserDefaults.standard.stringArray(forKey: trustedDevicesKey) ?? []
 		return trusted.contains(id)
 	}
 
-	func trustDevice(id: String) {
+	func trustedDevices() -> [(id: String, name: String)] {
+		let ids = UserDefaults.standard.stringArray(forKey: trustedDevicesKey) ?? []
+		let names = UserDefaults.standard.dictionary(forKey: trustedNamesKey) as? [String: String] ?? [:]
+		return ids.map { ($0, names[$0] ?? $0) }
+	}
+
+	func trustDevice(id: String, name: String? = nil) {
 		var trusted = UserDefaults.standard.stringArray(forKey: trustedDevicesKey) ?? []
 		if !trusted.contains(id) {
 			trusted.append(id)
@@ -1140,12 +1627,20 @@ final class AirLinkPairingManager {
 			print("AirLink Pairing: Saved deviceId '\(id)' to trusted devices in UserDefaults")
 			fflush(stdout)
 		}
+		if let name, !name.isEmpty {
+			var names = UserDefaults.standard.dictionary(forKey: trustedNamesKey) as? [String: String] ?? [:]
+			names[id] = name
+			UserDefaults.standard.set(names, forKey: trustedNamesKey)
+		}
 	}
 
 	func removeTrustedDevice(id: String) {
 		var trusted = UserDefaults.standard.stringArray(forKey: trustedDevicesKey) ?? []
 		trusted.removeAll { $0 == id }
 		UserDefaults.standard.set(trusted, forKey: trustedDevicesKey)
+		var names = UserDefaults.standard.dictionary(forKey: trustedNamesKey) as? [String: String] ?? [:]
+		names.removeValue(forKey: id)
+		UserDefaults.standard.set(names, forKey: trustedNamesKey)
 	}
 }
 
@@ -1194,24 +1689,57 @@ final class AirLinkClipboardManager {
 			return
 		}
 
-		guard let copiedText = NSPasteboard.general.string(forType: .string),
-		      !copiedText.isEmpty,
-		      copiedText != lastSentString,
-		      copiedText != lastCopiedText else {
+		if let copiedText = NSPasteboard.general.string(forType: .string),
+		   !copiedText.isEmpty {
+			guard copiedText != lastSentString, copiedText != lastCopiedText else { return }
+			lastCopiedText = copiedText
+			lastSentString = copiedText
+
+			let payload: [String: Any] = [
+				"type": "clipboard",
+				"data": copiedText
+			]
+			if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+			   let jsonString = String(data: jsonData, encoding: .utf8) {
+				AirLinkWebSocketServer.shared.sendMessage(json: jsonString)
+				print("AirLink Sent: Clipboard (\(copiedText.count) chars)")
+				fflush(stdout)
+			}
 			return
 		}
 
-		lastCopiedText = copiedText
-		lastSentString = copiedText
+		// Check for copied image on Mac pasteboard
+		if let image = NSImage(pasteboard: NSPasteboard.general),
+		   let tiff = image.tiffRepresentation,
+		   let bitmap = NSBitmapImageRep(data: tiff),
+		   let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8]),
+		   jpegData.count <= 2_500_000 {
+			let b64 = jpegData.base64EncodedString()
+			guard b64 != lastSentString else { return }
+			lastSentString = b64
+			let payload: [String: Any] = [
+				"type": "clipboard_image",
+				"data": b64
+			]
+			if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+			   let jsonString = String(data: jsonData, encoding: .utf8) {
+				AirLinkWebSocketServer.shared.sendMessage(json: jsonString)
+				print("AirLink Sent: Clipboard Image (\(jpegData.count) bytes)")
+				fflush(stdout)
+			}
+		}
+	}
 
-		let payload: [String: Any] = [
-			"type": "clipboard",
-			"data": copiedText
-		]
-		if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
-		   let jsonString = String(data: jsonData, encoding: .utf8) {
-			AirLinkWebSocketServer.shared.sendMessage(json: jsonString)
-			print("AirLink Sent: Clipboard (\(copiedText.count) chars)")
+	func applyRemoteClipboardImage(base64: String) {
+		DispatchQueue.main.async {
+			guard let data = Data(base64Encoded: base64),
+			      let image = NSImage(data: data) else { return }
+			let pasteboard = NSPasteboard.general
+			pasteboard.clearContents()
+			pasteboard.writeObjects([image])
+			self.remoteWrittenChangeCount = pasteboard.changeCount
+			self.lastChangeCount = pasteboard.changeCount
+			print("AirLink Clipboard: wrote remote image (\(data.count) bytes) to NSPasteboard")
 			fflush(stdout)
 		}
 	}

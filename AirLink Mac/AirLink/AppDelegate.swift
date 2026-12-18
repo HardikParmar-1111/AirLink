@@ -95,6 +95,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
 		// Start Notch Drop Zone for instant file beaming
 		AirLinkNotchDropManager.shared.setup()
+
+		// Start Canopy-style right-edge Portal overlay
+		AirLinkPortalOverlayManager.shared.setup()
+
+		// Start Both-Side Universal Control edge cursor
+		UniversalControlManager.shared.start()
 	}
 
 	// MARK: - Menu Bar & Drop Target Setup

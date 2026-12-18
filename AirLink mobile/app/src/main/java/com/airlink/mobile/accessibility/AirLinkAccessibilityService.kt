@@ -5,12 +5,20 @@ import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 
@@ -22,6 +30,14 @@ class AirLinkAccessibilityService : AccessibilityService() {
 
     private var touchStartPoint: PointF? = null
     private var touchStartTime: Long = 0L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var cursorView: View? = null
+    private var cursorParams: WindowManager.LayoutParams? = null
+    private var cursorX: Float = 0f
+    private var cursorY: Float = 0f
+    private var ucEntryEdge: String = "left"
+    private var isCursorActive: Boolean = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -38,11 +54,188 @@ class AirLinkAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        hideCursorOverlay()
         if (instance == this) {
             instance = null
         }
         super.onDestroy()
         Log.d(TAG, "AirLinkAccessibilityService destroyed")
+    }
+
+    private fun getScreenSize(): Pair<Float, Float> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.currentWindowMetrics.bounds
+            b.width().toFloat() to b.height().toFloat()
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels.toFloat() to metrics.heightPixels.toFloat()
+        }
+    }
+
+    private fun ensureCursorOverlay(): Boolean {
+        if (cursorView != null) return true
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val density = resources.displayMetrics.density
+        val sizePx = (32 * density).toInt().coerceAtLeast(36)
+        val view = object : View(this) {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.BLACK
+                style = Paint.Style.FILL
+            }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = 2.2f * density
+                strokeJoin = Paint.Join.ROUND
+            }
+            private val arrowPath = Path().apply {
+                val s = density
+                moveTo(2f * s, 2f * s)
+                lineTo(2f * s, 22f * s)
+                lineTo(7f * s, 17f * s)
+                lineTo(11f * s, 25f * s)
+                lineTo(13.8f * s, 23.6f * s)
+                lineTo(9.8f * s, 15.6f * s)
+                lineTo(16.5f * s, 15.6f * s)
+                close()
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                canvas.drawPath(arrowPath, strokePaint)
+                canvas.drawPath(arrowPath, fillPaint)
+            }
+        }
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+
+        val typesToTry = mutableListOf(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+        if (Settings.canDrawOverlays(this)) {
+            typesToTry.add(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+        }
+
+        for (windowType in typesToTry) {
+            val params = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                windowType,
+                flags,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = cursorX.toInt()
+                y = cursorY.toInt()
+            }
+            try {
+                wm.addView(view, params)
+                cursorView = view
+                cursorParams = params
+                return true
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to add cursor overlay (type=$windowType): ${t.message}", t)
+            }
+        }
+        return false
+    }
+
+    private fun hideCursorOverlay() {
+        isCursorActive = false
+        val view = cursorView ?: return
+        cursorView = null
+        cursorParams = null
+        try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            wm.removeViewImmediate(view)
+        } catch (_: Throwable) {}
+    }
+
+    fun handleUcEnter(edge: String, normY: Float, onFailed: (() -> Unit)? = null) {
+        mainHandler.post {
+            val (w, h) = getScreenSize()
+            ucEntryEdge = edge
+            cursorX = if (edge == "left") 8f else (w - 16f)
+            cursorY = (normY.coerceIn(0.02f, 0.98f) * h)
+            val added = ensureCursorOverlay()
+            if (!added) {
+                isCursorActive = false
+                onFailed?.invoke()
+                return@post
+            }
+            isCursorActive = true
+            updateCursorOverlayPosition()
+        }
+    }
+
+    fun handleUcMove(dx: Float, dy: Float, onExit: (edge: String, normY: Float) -> Unit) {
+        mainHandler.post {
+            if (!isCursorActive) return@post
+            val (w, h) = getScreenSize()
+            val scale = resources.displayMetrics.density * 1.15f
+            val nextX = cursorX + dx * scale
+            val nextY = (cursorY + dy * scale).coerceIn(0f, h - 4f)
+
+            if (ucEntryEdge == "left" && nextX < -6f && dx < -1.5f) {
+                val exitY = (nextY / maxOf(1f, h)).coerceIn(0.05f, 0.95f)
+                hideCursorOverlay()
+                onExit("left", exitY)
+                return@post
+            }
+            if (ucEntryEdge == "right" && nextX > w + 6f && dx > 1.5f) {
+                val exitY = (nextY / maxOf(1f, h)).coerceIn(0.05f, 0.95f)
+                hideCursorOverlay()
+                onExit("right", exitY)
+                return@post
+            }
+
+            cursorX = nextX.coerceIn(0f, w - 4f)
+            cursorY = nextY
+            updateCursorOverlayPosition()
+        }
+    }
+
+    fun handleUcClick(button: String, action: String) {
+        mainHandler.post {
+            if (!isCursorActive) return@post
+            val (w, h) = getScreenSize()
+            val normX = (cursorX / maxOf(1f, w)).coerceIn(0f, 1f)
+            val normY = (cursorY / maxOf(1f, h)).coerceIn(0f, 1f)
+            if (button == "right") {
+                if (action == "up") {
+                    triggerGlobal("back")
+                }
+            } else {
+                touch(action, normX, normY)
+            }
+        }
+    }
+
+    fun handleUcScroll(dx: Float, dy: Float) {
+        mainHandler.post {
+            if (!isCursorActive) return@post
+            scroll(dx, dy, 1.8f)
+        }
+    }
+
+    fun handleUcExit() {
+        mainHandler.post {
+            hideCursorOverlay()
+        }
+    }
+
+    private fun updateCursorOverlayPosition() {
+        val view = cursorView ?: return
+        val params = cursorParams ?: return
+        params.x = cursorX.toInt()
+        params.y = cursorY.toInt()
+        try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            wm.updateViewLayout(view, params)
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -319,6 +512,28 @@ class AirLinkAccessibilityService : AccessibilityService() {
                 return false
             }
             return service.triggerGlobal(action)
+        }
+
+        fun ucEnter(edge: String, normY: Float, onFailed: (() -> Unit)? = null): Boolean {
+            val svc = instance ?: return false
+            svc.handleUcEnter(edge, normY, onFailed)
+            return true
+        }
+
+        fun ucMove(dx: Float, dy: Float, onExit: (edge: String, normY: Float) -> Unit) {
+            instance?.handleUcMove(dx, dy, onExit)
+        }
+
+        fun ucClick(button: String, action: String) {
+            instance?.handleUcClick(button, action)
+        }
+
+        fun ucScroll(dx: Float, dy: Float) {
+            instance?.handleUcScroll(dx, dy)
+        }
+
+        fun ucExit() {
+            instance?.handleUcExit()
         }
 
         fun isPermissionGranted(context: Context): Boolean {

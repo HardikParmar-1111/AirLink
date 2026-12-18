@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.airlink.mobile.battery.BatteryMonitor
 import com.airlink.mobile.clipboard.ClipboardSyncManager
 import com.airlink.mobile.data.ClipboardPayload
+import com.airlink.mobile.network.AirLinkConnectionService
 import com.airlink.mobile.network.AirLinkDiscoveryManager
 import com.airlink.mobile.network.AirLinkWebSocketManager
 import com.airlink.mobile.network.ConnectionState
@@ -110,6 +111,11 @@ class AirLinkViewModel(application: Application) : AndroidViewModel(application)
     val statusDetail: StateFlow<String?> = _statusDetail.asStateFlow()
 
     var onConnectionLostCallback: (() -> Unit)? = null
+    var onStartCameraRequested: (() -> Unit)? = null
+    var onStopCameraRequested: (() -> Unit)? = null
+    var onFlipCameraRequested: (() -> Unit)? = null
+    var onStartAudioStreamRequested: (() -> Unit)? = null
+    var onStopAudioStreamRequested: (() -> Unit)? = null
 
     init {
         // Collect incoming WebSocket messages
@@ -121,6 +127,7 @@ class AirLinkViewModel(application: Application) : AndroidViewModel(application)
 
         socketManager.onPairingAccepted = {
             batteryMonitor.sendCurrentStatus()
+            AirLinkConnectionService.start(getApplication(), _connectedMacName.value ?: "Mac")
         }
 
         socketManager.onConnectionLost = {
@@ -147,6 +154,14 @@ class AirLinkViewModel(application: Application) : AndroidViewModel(application)
             Log.d(TAG, "Mac requested stop_mirroring -> halting capture session")
             ScreenCaptureService.stop(getApplication())
         }
+        socketManager.onStartCameraRequested = { onStartCameraRequested?.invoke() }
+        socketManager.onStopCameraRequested = { onStopCameraRequested?.invoke() }
+        socketManager.onFlipCameraRequested = { onFlipCameraRequested?.invoke() }
+        socketManager.onStartAudioStreamRequested = { onStartAudioStreamRequested?.invoke() }
+        socketManager.onStopAudioStreamRequested = {
+            com.airlink.mobile.streaming.AudioCaptureService.stop(getApplication())
+            onStopAudioStreamRequested?.invoke()
+        }
 
         // Start battery monitoring
         batteryMonitor.start()
@@ -154,9 +169,21 @@ class AirLinkViewModel(application: Application) : AndroidViewModel(application)
         // Check initial permissions state
         refreshPermissionsState()
 
-        // Start mDNS discovery immediately (without auto-connecting)
+        // Start mDNS discovery immediately; auto-connect if a Mac matches our AirLink Account
         discoveryManager.startDiscovery()
+
+        viewModelScope.launch {
+            discoveryManager.discoveredDevices.collect { devices ->
+                val matched = devices.firstOrNull { it.isAccountMatch } ?: return@collect
+                if (socketManager.connectionState.value is ConnectionState.Disconnected && !userDisconnected) {
+                    Log.d(TAG, "AirLink Account match found on Wi-Fi: ${matched.name} — auto-connecting")
+                    connectToDevice(matched)
+                }
+            }
+        }
     }
+
+    private var userDisconnected = false
 
     fun getLocalStreamUrl(): String {
         return NetworkUtils.getStreamUrl(getApplication())
@@ -181,10 +208,23 @@ class AirLinkViewModel(application: Application) : AndroidViewModel(application)
         ScreenCaptureService.stop(getApplication())
     }
 
+    fun startAudioCapture(resultCode: Int, data: Intent) {
+        com.airlink.mobile.streaming.AudioCaptureService.start(getApplication(), resultCode, data)
+    }
+
+    fun stopAudioCapture() {
+        com.airlink.mobile.streaming.AudioCaptureService.stop(getApplication())
+    }
+
     fun connectToDevice(device: DiscoveredDevice) {
+        userDisconnected = false
         _connectedMacName.value = device.name
         _statusDetail.value = null
         socketManager.connect(device.host, device.port)
+    }
+
+    fun restartDiscovery() {
+        discoveryManager.restartDiscovery()
     }
 
     fun stopRinging() {
@@ -197,6 +237,8 @@ class AirLinkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onDisconnectClicked() {
+        userDisconnected = true
+        AirLinkConnectionService.stop(getApplication())
         stopRinging()
         stopScreenCapture()
         clearClipboardListeners()
