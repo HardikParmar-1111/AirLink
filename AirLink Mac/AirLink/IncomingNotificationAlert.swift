@@ -70,14 +70,16 @@ struct IncomingNotificationAlertView: View {
 				.buttonStyle(.plain)
 			}
 
-			VStack(spacing: 8) {
-				HStack(spacing: 8) {
-					templateButton(AirLinkReplyTemplates.callBackLater)
-					templateButton(AirLinkReplyTemplates.pleaseTextMe)
-				}
-				HStack(spacing: 8) {
-					templateButton(AirLinkReplyTemplates.inAMeeting)
-					Spacer(minLength: 0)
+			if isPhoneCall {
+				VStack(spacing: 8) {
+					HStack(spacing: 8) {
+						templateButton(AirLinkReplyTemplates.callBackLater)
+						templateButton(AirLinkReplyTemplates.pleaseTextMe)
+					}
+					HStack(spacing: 8) {
+						templateButton(AirLinkReplyTemplates.inAMeeting)
+						Spacer(minLength: 0)
+					}
 				}
 			}
 

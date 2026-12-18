@@ -2,16 +2,24 @@ package com.airlink.mobile.notifications
 
 import android.app.Notification
 import android.app.RemoteInput
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import com.airlink.mobile.network.AirLinkWebSocketManager
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -20,10 +28,106 @@ import java.util.concurrent.ConcurrentHashMap
 class AirLinkNotificationListener : NotificationListenerService() {
 
     private val replyActionMap = ConcurrentHashMap<String, Notification.Action>()
+    private val mediaControllers = mutableListOf<MediaController>()
+    private var lastNowPlayingKey: String = ""
+
+    private val mediaCallback = object : MediaController.Callback() {
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            emitActiveMedia(metadata, null)
+        }
+
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            val s = state?.state ?: return
+            if (s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_PAUSED || s == PlaybackState.STATE_STOPPED || s == PlaybackState.STATE_NONE) {
+                emitActiveMedia(null, state)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         instance = this
+        setupMediaSessionListener()
+    }
+
+    private fun setupMediaSessionListener() {
+        try {
+            val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
+            val component = ComponentName(this, AirLinkNotificationListener::class.java)
+            val sessions = msm.getActiveSessions(component)
+            attachControllers(sessions)
+            msm.addOnActiveSessionsChangedListener({ updated ->
+                if (updated != null) attachControllers(updated)
+            }, component)
+        } catch (t: Throwable) {
+            Log.w(TAG, "MediaSession listener unavailable: ${t.message}")
+        }
+    }
+
+    private fun attachControllers(controllers: List<MediaController>) {
+        mediaControllers.forEach { runCatching { it.unregisterCallback(mediaCallback) } }
+        mediaControllers.clear()
+        if (controllers.isEmpty()) {
+            if (lastNowPlayingKey.isNotEmpty()) {
+                lastNowPlayingKey = ""
+                AirLinkWebSocketManager.sendNowPlaying("", "", "", false)
+            }
+            return
+        }
+        for (controller in controllers) {
+            controller.registerCallback(mediaCallback)
+            mediaControllers.add(controller)
+            if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                emitFromController(controller)
+            }
+        }
+    }
+
+    private fun emitActiveMedia(metadata: MediaMetadata?, state: PlaybackState?) {
+        val active = mediaControllers.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING
+        } ?: mediaControllers.firstOrNull() ?: return
+        emitFromController(active, metadata, state)
+    }
+
+    private fun emitFromController(
+        controller: MediaController,
+        overrideMeta: MediaMetadata? = null,
+        overrideState: PlaybackState? = null
+    ) {
+        val meta = overrideMeta ?: controller.metadata ?: return
+        val title = meta.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
+        val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.trim()
+            ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.trim()
+            ?: controller.packageName
+        if (title.isEmpty()) return
+        val isPlaying = (overrideState?.state ?: controller.playbackState?.state) == PlaybackState.STATE_PLAYING
+        val key = "$title|$artist|$isPlaying"
+        if (key == lastNowPlayingKey) return
+        lastNowPlayingKey = key
+        val artworkBase64 = extractArtworkBase64(meta)
+        AirLinkWebSocketManager.sendNowPlaying(title, artist, controller.packageName, isPlaying, artworkBase64)
+    }
+
+    private fun extractArtworkBase64(meta: MediaMetadata): String? {
+        val raw = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+            ?: return null
+        return try {
+            val maxW = 160
+            val maxH = 110
+            val scale = minOf(maxW.toFloat() / raw.width.coerceAtLeast(1), maxH.toFloat() / raw.height.coerceAtLeast(1), 1f)
+            val targetW = (raw.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (raw.height * scale).toInt().coerceAtLeast(1)
+            val scaled = if (scale < 1f) Bitmap.createScaledBitmap(raw, targetW, targetH, true) else raw
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Artwork encode failed: ${t.message}")
+            null
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -36,13 +140,16 @@ class AirLinkNotificationListener : NotificationListenerService() {
             return
         }
 
-        // Ignore ongoing notifications like media players, foreground services, downloads
-        if (sbn.isOngoing) {
-            return
-        }
-
         val notification = sbn.notification ?: return
         val extras = notification.extras
+
+        val isMediaTransport = notification.category == Notification.CATEGORY_TRANSPORT ||
+            extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true
+
+        // Ignore ongoing notifications (downloads, foreground services) EXCEPT media players
+        if (sbn.isOngoing && !isMediaTransport) {
+            return
+        }
 
         // Extract title and text with safe null checks
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
@@ -76,6 +183,16 @@ class AirLinkNotificationListener : NotificationListenerService() {
             packageName
         }
 
+        // Check if this is a media/Now Playing notification (Spotify, YouTube Music, etc.)
+        if (isMediaTransport && title.isNotBlank()) {
+            val key = "$title|${text.ifBlank { appName }}"
+            if (key != lastNowPlayingKey) {
+                lastNowPlayingKey = key
+                AirLinkWebSocketManager.sendNowPlaying(title, text.ifBlank { appName }, appName)
+            }
+            return
+        }
+
         Log.d(TAG, "Notification received: app='$appName', title='$title', text='$text', key='$sbnKey'")
 
         // Broadcast JSON payload via WebSocket immediately BEFORE scanning for RemoteInput reply actions
@@ -94,7 +211,9 @@ class AirLinkNotificationListener : NotificationListenerService() {
             Log.d(TAG, "Sent incoming_notification JSON to Mac (result=$sent)")
 
             listenerCallback?.invoke(appName, title, text, packageName, sbnKey)
-            AirLinkWebSocketManager.broadcastNotification(appName, title, text, packageName, sbnKey)
+            if (!sent) {
+                AirLinkWebSocketManager.broadcastNotification(appName, title, text, packageName, sbnKey)
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "Error broadcasting notification to Mac: ${t.message}", t)
         }
@@ -148,6 +267,7 @@ class AirLinkNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         instance = this
         _isConnected = true
+        setupMediaSessionListener()
         Log.d(TAG, "NotificationListener connected")
     }
 
@@ -173,6 +293,50 @@ class AirLinkNotificationListener : NotificationListenerService() {
 
         fun executeReply(notificationKey: String, message: String) {
             instance?.executeReply(notificationKey, message)
+        }
+
+        fun syncCurrentMedia(force: Boolean = true) {
+            val svc = instance ?: return
+            if (force) {
+                svc.lastNowPlayingKey = ""
+            }
+            try {
+                val msm = svc.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+                if (msm != null) {
+                    val component = ComponentName(svc, AirLinkNotificationListener::class.java)
+                    val sessions = msm.getActiveSessions(component)
+                    svc.attachControllers(sessions)
+                }
+                val playing = svc.mediaControllers.firstOrNull {
+                    it.playbackState?.state == PlaybackState.STATE_PLAYING
+                }
+                if (playing != null) {
+                    svc.emitFromController(playing)
+                } else {
+                    AirLinkWebSocketManager.sendNowPlaying("", "", "", false)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "syncCurrentMedia failed: ${t.message}")
+            }
+        }
+
+        fun executeMediaControl(command: String) {
+            val svc = instance ?: return
+            val controller = svc.mediaControllers.firstOrNull {
+                it.playbackState?.state == PlaybackState.STATE_PLAYING
+            } ?: svc.mediaControllers.firstOrNull() ?: return
+            val controls = controller.transportControls
+            when (command.lowercase()) {
+                "previous" -> controls.skipToPrevious()
+                "next" -> controls.skipToNext()
+                "play_pause" -> {
+                    if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                        controls.pause()
+                    } else {
+                        controls.play()
+                    }
+                }
+            }
         }
 
         var listenerCallback: ((appName: String, title: String, text: String, packageName: String, key: String) -> Unit)? = null

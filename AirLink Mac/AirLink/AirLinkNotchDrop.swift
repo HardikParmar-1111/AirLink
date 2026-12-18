@@ -15,43 +15,59 @@ import AppKit
 import Foundation
 import SwiftUI
 
-// MARK: - Notch Geometry Shape (Flat Top Edge, Rounded Bottom Corners)
+// MARK: - Notch Geometry Shape (Flared Concave Top Ears, Rounded Bottom Corners)
 struct NotchShape: Shape {
+	var topEarRadius: CGFloat = 14
 	var bottomRadius: CGFloat = 24
 
-	var animatableData: CGFloat {
-		get { bottomRadius }
-		set { bottomRadius = newValue }
+	var animatableData: AnimatablePair<CGFloat, CGFloat> {
+		get { AnimatablePair(topEarRadius, bottomRadius) }
+		set {
+			topEarRadius = newValue.first
+			bottomRadius = newValue.second
+		}
 	}
 
 	func path(in rect: CGRect) -> Path {
 		var path = Path()
-		let r = min(bottomRadius, rect.height, rect.width / 2)
-		// Flat top edge: straight line from top-left (minX, minY) to top-right (maxX, minY)
+		let ear = min(topEarRadius, rect.height / 3, rect.width / 6)
+		let br = min(bottomRadius, max(0, rect.height - ear), max(0, (rect.width - 2 * ear) / 2))
+		let bodyMinX = rect.minX + ear
+		let bodyMaxX = rect.maxX - ear
+
+		// Top edge from top-left ear tip to top-right ear tip
 		path.move(to: CGPoint(x: rect.minX, y: rect.minY))
 		path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-		// Right edge down to bottom-right corner start
-		path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
-		// Bottom-right rounded corner
+		// Concave flared top-right corner
+		path.addQuadCurve(
+			to: CGPoint(x: bodyMaxX, y: rect.minY + ear),
+			control: CGPoint(x: bodyMaxX, y: rect.minY)
+		)
+		// Right wall down to bottom-right rounded corner
+		path.addLine(to: CGPoint(x: bodyMaxX, y: rect.maxY - br))
 		path.addArc(
-			center: CGPoint(x: rect.maxX - r, y: rect.maxY - r),
-			radius: r,
+			center: CGPoint(x: bodyMaxX - br, y: rect.maxY - br),
+			radius: br,
 			startAngle: .degrees(0),
 			endAngle: .degrees(90),
 			clockwise: false
 		)
 		// Bottom edge
-		path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+		path.addLine(to: CGPoint(x: bodyMinX + br, y: rect.maxY))
 		// Bottom-left rounded corner
 		path.addArc(
-			center: CGPoint(x: rect.minX + r, y: rect.maxY - r),
-			radius: r,
+			center: CGPoint(x: bodyMinX + br, y: rect.maxY - br),
+			radius: br,
 			startAngle: .degrees(90),
 			endAngle: .degrees(180),
 			clockwise: false
 		)
-		// Left edge straight up to top-left
-		path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+		// Left wall up to top-left concave ear
+		path.addLine(to: CGPoint(x: bodyMinX, y: rect.minY + ear))
+		path.addQuadCurve(
+			to: CGPoint(x: rect.minX, y: rect.minY),
+			control: CGPoint(x: bodyMinX, y: rect.minY)
+		)
 		path.closeSubpath()
 		return path
 	}
@@ -65,6 +81,8 @@ final class NotchDropState: ObservableObject {
 	@Published var isSuccess: Bool = false
 	@Published var isReceived: Bool = false
 	@Published var isPairingRequest: Bool = false
+	@Published var isMusicPlayingMode: Bool = false
+	@Published var activeTab: Int = 0 // 0: Actions & Drop, 1: Now Playing
 	@Published var pairingDeviceName: String = ""
 	@Published var pairingDeviceId: String = ""
 	@Published var activeFileName: String? = nil
@@ -84,33 +102,39 @@ struct NotchDropContentView: View {
 
 	private let springAnimation = Animation.spring(response: 0.3, dampingFraction: 0.65, blendDuration: 0)
 
+	private var currentWidth: CGFloat {
+		guard state.isExpanded else { return 300 }
+		if state.activeTab == 1 && !state.isPairingRequest && !state.isReceived {
+			return 360
+		}
+		return 560
+	}
+
+	private var currentHeight: CGFloat {
+		guard state.isExpanded else { return 60 }
+		if state.activeTab == 1 && !state.isPairingRequest && !state.isReceived {
+			return 152
+		}
+		return 148
+	}
+
 	var body: some View {
 		ZStack(alignment: .top) {
-			// Root notch shape: invisible Color.clear at rest (300x60), expands into black Dynamic Island (400x120)
+			// Root notch shape: pure hardware #000000 with zero outer stroke or shadow halo
 			notchBackground(
-				width: state.isExpanded ? 400 : 300,
-				height: state.isExpanded ? 120 : 60,
+				width: currentWidth,
+				height: currentHeight,
 				isExpanded: state.isExpanded
 			)
 			.contentShape(Rectangle())
-			.shadow(
-				color: Color.black.opacity(state.isExpanded ? 0.45 : 0.0),
-				radius: 18,
-				x: 0,
-				y: 8
-			)
-			.overlay(
-				notchStroke(
-					width: state.isExpanded ? 400 : 300,
-					height: state.isExpanded ? 120 : 60,
-					isExpanded: state.isExpanded
-				)
-			)
 			.overlay(
 				Group {
 					if state.isExpanded {
 						if state.isPairingRequest {
 							pairingView
+								.transition(.opacity.combined(with: .scale(scale: 0.96)))
+						} else if state.isReceived {
+							notificationBannerView
 								.transition(.opacity.combined(with: .scale(scale: 0.96)))
 						} else {
 							expandedView
@@ -126,187 +150,290 @@ struct NotchDropContentView: View {
 		.animation(springAnimation, value: state.isSuccess)
 		.animation(springAnimation, value: state.isReceived)
 		.animation(springAnimation, value: state.isPairingRequest)
+		.animation(springAnimation, value: state.activeTab)
 	}
 
 	@ViewBuilder
 	private func notchBackground(width: CGFloat, height: CGFloat, isExpanded: Bool) -> some View {
-		if #available(macOS 14.0, *) {
-			UnevenRoundedRectangle(
-				topLeadingRadius: 0,
-				bottomLeadingRadius: 24,
-				bottomTrailingRadius: 24,
-				topTrailingRadius: 0,
-				style: .continuous
-			)
-			.fill(isExpanded ? Color.black : Color.clear)
+		NotchShape(topEarRadius: 18, bottomRadius: 26)
+			.fill(isExpanded ? Color(.displayP3, red: 0, green: 0, blue: 0, opacity: 1) : Color.clear)
 			.frame(width: width, height: height)
-		} else {
-			NotchShape(bottomRadius: 24)
-				.fill(isExpanded ? Color.black : Color.clear)
-				.frame(width: width, height: height)
-		}
 	}
 
-	@ViewBuilder
-	private func notchStroke(width: CGFloat, height: CGFloat, isExpanded: Bool) -> some View {
-		if #available(macOS 14.0, *) {
-			UnevenRoundedRectangle(
-				topLeadingRadius: 0,
-				bottomLeadingRadius: 24,
-				bottomTrailingRadius: 24,
-				topTrailingRadius: 0,
-				style: .continuous
-			)
-			.stroke(Color.white.opacity(isExpanded ? 0.12 : 0.0), lineWidth: 1)
-			.frame(width: width, height: height)
-		} else {
-			NotchShape(bottomRadius: 24)
-				.stroke(Color.white.opacity(isExpanded ? 0.12 : 0.0), lineWidth: 1)
-				.frame(width: width, height: height)
-		}
-	}
-
-	// MARK: - Expanded NotchNook Layout
-	private var expandedView: some View {
-		HStack(spacing: 12) {
-			// Left Side: Files Tray Drop Zone
-			leftTrayView
-
-			// Right Side: Connected Device / AirLink Bounding Box
-			rightStatusView
-		}
-		// Padded to sit cleanly below the 32pt physical hardware notch
-		.padding(.top, 34)
-		.padding(.bottom, 12)
-		.padding(.horizontal, 14)
-	}
-
-	// MARK: - Left Side: Files Tray
-	private var leftTrayView: some View {
-		VStack(spacing: 5) {
-			if state.isSuccess {
-				Image(systemName: "checkmark.circle.fill")
-					.font(.system(size: 20, weight: .bold))
-					.foregroundColor(.green)
-				Text("Sent!")
-					.font(.system(size: 11, weight: .bold, design: .rounded))
-					.foregroundColor(.white)
-			} else if state.isReceived {
-				Image(systemName: "arrow.down.circle.fill")
-					.font(.system(size: 20, weight: .bold))
-					.foregroundColor(.green)
-				Text("Received!")
-					.font(.system(size: 11, weight: .bold, design: .rounded))
-					.foregroundColor(.white)
-			} else {
-				Image(systemName: "tray.and.arrow.down.fill")
-					.font(.system(size: 20, weight: .bold))
-					.foregroundColor(.cyan)
-				Text("Drop to send")
-					.font(.system(size: 11, weight: .bold, design: .rounded))
+	// MARK: - Arriving Notification Banner inside Notch
+	private var notificationBannerView: some View {
+		HStack(spacing: 14) {
+			ZStack {
+				RoundedRectangle(cornerRadius: 12, style: .continuous)
+					.fill(Color.white.opacity(0.10))
+					.frame(width: 44, height: 44)
+				Image(systemName: "bell.badge.fill")
+					.font(.system(size: 19, weight: .semibold))
 					.foregroundColor(.white)
 			}
-		}
-		.frame(maxWidth: .infinity, maxHeight: .infinity)
-		.background(
-			RoundedRectangle(cornerRadius: 14, style: .continuous)
-				.fill(state.isSuccess || state.isReceived ? Color.green.opacity(0.12) : Color.cyan.opacity(0.08))
-		)
-		.overlay(
-			RoundedRectangle(cornerRadius: 14, style: .continuous)
-				.strokeBorder(
-					style: StrokeStyle(lineWidth: 1.5, dash: (state.isSuccess || state.isReceived) ? [] : [5, 4])
-				)
-				.foregroundColor(state.isSuccess || state.isReceived ? Color.green.opacity(0.8) : Color.cyan.opacity(0.85))
-		)
-	}
 
-	// MARK: - Right Side: Connected Device Box
-	private var rightStatusView: some View {
-		let isConnected = model.connectedDeviceName != nil
-		let deviceName = model.connectedDeviceName ?? "Android Device"
-
-		return VStack(alignment: .leading, spacing: 3) {
-			HStack(spacing: 5) {
-				Circle()
-					.fill(isConnected ? Color.green : Color.orange)
-					.frame(width: 7, height: 7)
-				Text(isConnected ? "Connected" : "AirLink")
-					.font(.system(size: 10, weight: .bold, design: .rounded))
-					.foregroundColor(isConnected ? .green : .orange)
-					.textCase(.uppercase)
-				Spacer(minLength: 0)
-				if isConnected {
-					HStack(spacing: 4) {
-						Button {
-							model.ringPhone()
-						} label: {
-							HStack(spacing: 3) {
-								Image(systemName: "bell.fill")
-									.font(.system(size: 8, weight: .bold))
-								Text("Ring")
-									.font(.system(size: 9, weight: .bold))
-							}
-							.foregroundColor(.yellow)
-							.padding(.horizontal, 6)
-							.padding(.vertical, 2)
-							.background(Color.yellow.opacity(0.18), in: Capsule())
-						}
-						.buttonStyle(.plain)
-
-						Button {
-							PhoneMirroringWindowController.shared.showMirroringWindow()
-						} label: {
-							HStack(spacing: 3) {
-								Image(systemName: "iphone.gen3")
-									.font(.system(size: 8, weight: .bold))
-								Text("Mirror")
-									.font(.system(size: 9, weight: .bold))
-							}
-							.foregroundColor(.cyan)
-							.padding(.horizontal, 6)
-							.padding(.vertical, 2)
-							.background(Color.cyan.opacity(0.18), in: Capsule())
-						}
-						.buttonStyle(.plain)
-					}
-				}
-			}
-
-			HStack(spacing: 6) {
-				Text(state.isSuccess || state.isReceived ? (state.feedbackSubtitle ?? deviceName) : deviceName)
-					.font(.system(size: 13, weight: .bold, design: .rounded))
+			VStack(alignment: .leading, spacing: 3) {
+				Text(state.feedbackTitle.isEmpty ? "Notification" : state.feedbackTitle)
+					.font(.system(size: 14, weight: .bold, design: .rounded))
 					.foregroundColor(.white)
 					.lineLimit(1)
 					.truncationMode(.tail)
-
-				if isConnected, let battery = model.batteryLevel {
-					HStack(spacing: 3) {
-						Image(systemName: model.batteryIconName)
-							.font(.system(size: 11, weight: .semibold))
-							.foregroundColor(model.batteryColor)
-						Text("\(battery)%")
-							.font(.system(size: 10, weight: .bold, design: .rounded))
-							.foregroundColor(.white.opacity(0.9))
-					}
-					.padding(.horizontal, 6)
-					.padding(.vertical, 2)
-					.background(Color.white.opacity(0.12), in: Capsule())
+				if let sub = state.feedbackSubtitle, !sub.isEmpty {
+					Text(sub)
+						.font(.system(size: 12, weight: .medium))
+						.foregroundColor(.white.opacity(0.72))
+						.lineLimit(2)
+						.truncationMode(.tail)
 				}
 			}
 
-			Text(state.isSuccess ? "Sent via AirLink" : (state.isReceived ? "Received via AirLink" : (isConnected ? "Ready for beaming" : "Waiting for connection...")))
-				.font(.system(size: 10, weight: .medium))
-				.foregroundColor(.white.opacity(0.65))
+			Spacer(minLength: 0)
+		}
+		.padding(.top, 38)
+		.padding(.bottom, 14)
+		.padding(.horizontal, 26)
+	}
+
+	// MARK: - Expanded Compact Pure-Black BoringNotch Layout
+	private var expandedView: some View {
+		VStack(spacing: 10) {
+			// Top Header Row flanking the physical hardware notch
+			HStack(spacing: 8) {
+				HStack(spacing: 6) {
+					tabIconButton(icon: "square.grid.2x2.fill", isSelected: state.activeTab == 0) {
+						state.activeTab = 0
+					}
+					tabIconButton(icon: "music.note", isSelected: state.activeTab == 1) {
+						state.activeTab = 1
+					}
+					if state.activeTab == 0 {
+						Circle()
+							.fill(model.connectedDeviceName != nil ? Color.green : Color.orange)
+							.frame(width: 6, height: 6)
+							.padding(.leading, 4)
+						Text(model.connectedDeviceName ?? "Waiting")
+							.font(.system(size: 11, weight: .semibold, design: .rounded))
+							.foregroundColor(.white.opacity(0.85))
+							.lineLimit(1)
+					}
+				}
+
+				Spacer(minLength: 0)
+
+				if state.activeTab == 0 {
+					if model.connectedDeviceName != nil, let battery = model.batteryLevel {
+						HStack(spacing: 5) {
+							Text("\(battery)%")
+								.font(.system(size: 11, weight: .bold, design: .rounded))
+								.foregroundColor(.white)
+							Image(systemName: model.batteryIconName)
+								.font(.system(size: 13, weight: .semibold))
+								.foregroundColor(model.batteryColor)
+						}
+					} else {
+						Text("AirLink")
+							.font(.system(size: 11, weight: .semibold, design: .rounded))
+							.foregroundColor(.white.opacity(0.5))
+					}
+				}
+			}
+			.frame(height: 26)
+
+			// Compact Middle Row
+			if state.activeTab == 0 {
+				HStack(spacing: 10) {
+					actionsDashedBox
+					dropDashedBox
+				}
+				.frame(maxHeight: .infinity)
+			} else {
+				musicNotchContent
+					.frame(maxHeight: .infinity)
+			}
+		}
+		.padding(.top, 8)
+		.padding(.bottom, 12)
+		.padding(.horizontal, 26)
+	}
+
+	private func tabIconButton(icon: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+		Button(action: action) {
+			Image(systemName: icon)
+				.font(.system(size: 11, weight: .semibold))
+				.foregroundColor(isSelected ? .white : .white.opacity(0.5))
+				.frame(width: 24, height: 24)
+				.background(
+					Circle()
+						.fill(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.08))
+				)
+		}
+		.buttonStyle(.plain)
+	}
+
+	private var actionsDashedBox: some View {
+		HStack(spacing: 12) {
+			notchActionCircle(icon: "bell.fill", label: "Ring", active: false) {
+				model.ringPhone()
+			}
+			notchActionCircle(icon: "iphone.gen3", label: "Mirror", active: false) {
+				PhoneMirroringWindowController.shared.showMirroringWindow()
+			}
+			notchActionCircle(icon: "video.fill", label: "Camera", active: false) {
+				ContinuityCameraWindowController.shared.showCameraWindow()
+			}
+			notchActionCircle(icon: "waveform", label: "Audio", active: model.isMacAudioEnabled) {
+				model.toggleMacAudio()
+			}
+		}
+		.padding(.horizontal, 14)
+		.frame(maxHeight: .infinity)
+		.background(
+			RoundedRectangle(cornerRadius: 16, style: .continuous)
+				.strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+				.foregroundColor(Color.white.opacity(0.15))
+		)
+	}
+
+	private func notchActionCircle(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+		Button(action: action) {
+			VStack(spacing: 5) {
+				ZStack {
+					Circle()
+						.fill(active ? Color.green.opacity(0.28) : Color.white.opacity(0.12))
+						.frame(width: 34, height: 34)
+					Image(systemName: icon)
+						.font(.system(size: 13, weight: .semibold))
+						.foregroundColor(active ? .green : .white)
+				}
+				Text(label)
+					.font(.system(size: 10, weight: .medium, design: .rounded))
+					.foregroundColor(.white.opacity(0.85))
+					.lineLimit(1)
+			}
+		}
+		.buttonStyle(.plain)
+	}
+
+	private var dropDashedBox: some View {
+		let isFeedback = state.isSuccess || state.isReceived
+		let iconName = state.isSuccess
+			? "checkmark.circle.fill"
+			: (state.isReceived ? "arrow.down.circle.fill" : "tray.and.arrow.down")
+		let titleText = state.isSuccess
+			? "Sent!"
+			: (state.isReceived ? (state.feedbackTitle.isEmpty ? "Received!" : state.feedbackTitle) : "Drop files here")
+
+		return VStack(spacing: 6) {
+			Image(systemName: iconName)
+				.font(.system(size: 20, weight: .medium))
+				.foregroundColor(isFeedback ? .green : .white.opacity(0.7))
+			Text(titleText)
+				.font(.system(size: 12, weight: .semibold, design: .rounded))
+				.foregroundColor(isFeedback ? .white : .white.opacity(0.7))
 				.lineLimit(1)
+				.truncationMode(.tail)
 		}
 		.padding(.horizontal, 12)
-		.padding(.vertical, 8)
-		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+		.frame(maxWidth: .infinity, maxHeight: .infinity)
 		.background(
-			RoundedRectangle(cornerRadius: 14, style: .continuous)
-				.fill(Color(white: 0.1))
+			RoundedRectangle(cornerRadius: 16, style: .continuous)
+				.fill(isFeedback ? Color.green.opacity(0.12) : Color.clear)
 		)
+		.overlay(
+			RoundedRectangle(cornerRadius: 16, style: .continuous)
+				.strokeBorder(style: StrokeStyle(lineWidth: 1, dash: isFeedback ? [] : [5, 4]))
+				.foregroundColor(isFeedback ? Color.green.opacity(0.6) : Color.white.opacity(0.15))
+		)
+	}
+
+	private var musicNotchContent: some View {
+		let hasTrack = (model.nowPlayingTitle?.isEmpty == false)
+		let title = hasTrack ? (model.nowPlayingTitle ?? "") : "No Music Playing"
+		let artist = hasTrack ? (model.nowPlayingArtist ?? "Android Media") : (model.connectedDeviceName ?? "Play music on phone")
+		let sourceLabel: String = {
+			let pkg = (model.nowPlayingApp ?? "").lowercased()
+			if pkg.contains("youtube") { return "YouTube" }
+			if pkg.contains("spotify") { return "Spotify" }
+			if pkg.contains("apple") || pkg.contains("music") { return "Music" }
+			return "Android"
+		}()
+
+		return VStack(spacing: 10) {
+			HStack(alignment: .top, spacing: 12) {
+				VStack(spacing: 4) {
+					ZStack {
+						RoundedRectangle(cornerRadius: 8, style: .continuous)
+							.fill(Color.white.opacity(0.10))
+							.frame(width: 72, height: 46)
+						if hasTrack, let artwork = model.nowPlayingArtwork {
+							Image(nsImage: artwork)
+								.resizable()
+								.aspectRatio(contentMode: .fill)
+								.frame(width: 72, height: 46)
+								.clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+						} else {
+							Image(systemName: hasTrack ? "music.note" : "music.note.list")
+								.font(.system(size: 16, weight: .semibold))
+								.foregroundColor(hasTrack ? .white : .white.opacity(0.45))
+						}
+					}
+
+					if hasTrack {
+						HStack(spacing: 4) {
+							Image(systemName: sourceLabel == "YouTube" ? "play.rectangle.fill" : "music.note")
+								.font(.system(size: 9, weight: .bold))
+								.foregroundColor(sourceLabel == "YouTube" ? .red : (sourceLabel == "Spotify" ? .green : .white.opacity(0.7)))
+							Text(sourceLabel)
+								.font(.system(size: 10, weight: .semibold, design: .rounded))
+								.foregroundColor(sourceLabel == "YouTube" ? .red.opacity(0.9) : .white.opacity(0.7))
+						}
+					}
+				}
+
+				VStack(alignment: .leading, spacing: 3) {
+					Text(title)
+						.font(.system(size: 13, weight: .semibold, design: .rounded))
+						.foregroundColor(hasTrack ? .white : .white.opacity(0.6))
+						.lineLimit(1)
+						.truncationMode(.tail)
+					Text(artist)
+						.font(.system(size: 11, weight: .medium))
+						.foregroundColor(.white.opacity(0.55))
+						.lineLimit(1)
+						.truncationMode(.tail)
+				}
+				.padding(.top, 2)
+
+				Spacer(minLength: 0)
+			}
+
+			HStack(spacing: 38) {
+				Button { model.sendMediaCommand("previous") } label: {
+					Image(systemName: "gobackward.5")
+						.font(.system(size: 16, weight: .semibold))
+						.foregroundColor(hasTrack ? .white.opacity(0.85) : .white.opacity(0.35))
+				}
+				.buttonStyle(.plain)
+				.disabled(!hasTrack)
+
+				Button { model.sendMediaCommand("play_pause") } label: {
+					Image(systemName: model.isMediaPlaying ? "pause.fill" : "play.fill")
+						.font(.system(size: 20, weight: .bold))
+						.foregroundColor(hasTrack ? .white.opacity(0.9) : .white.opacity(0.35))
+				}
+				.buttonStyle(.plain)
+				.disabled(!hasTrack)
+
+				Button { model.sendMediaCommand("next") } label: {
+					Image(systemName: "goforward.5")
+						.font(.system(size: 16, weight: .semibold))
+						.foregroundColor(hasTrack ? .white.opacity(0.85) : .white.opacity(0.35))
+				}
+				.buttonStyle(.plain)
+				.disabled(!hasTrack)
+			}
+		}
+		.frame(maxWidth: .infinity, maxHeight: .infinity)
 	}
 
 	// MARK: - Pairing Request Layout
@@ -471,11 +598,16 @@ final class AirLinkNotchDropManager: NSObject {
 	private let restingWidth: CGFloat = 300
 	private let restingHeight: CGFloat = 60
 
-	// Expanded: NotchNook Dynamic Island dimensions
-	private let expandedWidth: CGFloat = 400
-	private let expandedHeight: CGFloat = 120
+	// Expanded: BoringNotch-style Dynamic Island dimensions
+	private let expandedWidth: CGFloat = 560
+	private let expandedHeight: CGFloat = 148
 
 	private var collapseWorkItem: DispatchWorkItem?
+	private var feedbackWorkItem: DispatchWorkItem?
+	private var hoverTimer: Timer?
+	private var isPointerInside: Bool = false
+	private var isDraggingOver: Bool = false
+	private var lastCollapseTime: Date = .distantPast
 
 	private override init() {
 		super.init()
@@ -519,16 +651,29 @@ final class AirLinkNotchDropManager: NSObject {
 		self.hostingView = hosting
 
 		container.onDragEntered = { [weak self] in
+			self?.isDraggingOver = true
+			self?.isPointerInside = true
 			self?.expandNotch()
 		}
 
 		container.onDragExited = { [weak self] in
-			self?.collapseNotch()
+			self?.isDraggingOver = false
+			self?.isPointerInside = false
+			if NotchDropState.shared.isMusicPlayingMode {
+				withAnimation(.spring(response: 0.3, dampingFraction: 0.65, blendDuration: 0)) {
+					NotchDropState.shared.activeTab = 1
+				}
+			} else if !NotchDropState.shared.isPairingRequest {
+				self?.collapseNotch()
+			}
 		}
 
 		container.onDropURLs = { [weak self] urls in
+			self?.isDraggingOver = false
 			self?.handleDroppedFiles(urls: urls)
 		}
+
+		startHoverMonitor()
 
 		panel.orderFrontRegardless()
 
@@ -561,10 +706,74 @@ final class AirLinkNotchDropManager: NSObject {
 		}
 	}
 
+	private func startHoverMonitor() {
+		hoverTimer?.invalidate()
+		let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+			self?.evaluateHoverState()
+		}
+		RunLoop.main.add(timer, forMode: .common)
+		hoverTimer = timer
+	}
+
+	private func evaluateHoverState() {
+		guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+		if isDraggingOver || NSEvent.pressedMouseButtons != 0 { return }
+
+		let mouse = NSEvent.mouseLocation
+		let state = NotchDropState.shared
+
+		if !state.isExpanded {
+			if Date().timeIntervalSince(lastCollapseTime) < 0.30 { return }
+			let triggerRect = NSRect(
+				x: screen.frame.midX - 110,
+				y: screen.frame.maxY - 38,
+				width: 220,
+				height: 38
+			)
+			if triggerRect.contains(mouse) {
+				isPointerInside = true
+				expandNotch()
+			}
+		} else {
+			let visibleRect = currentVisibleNotchRect(on: screen)
+			let inside = visibleRect.contains(mouse)
+			if inside {
+				isPointerInside = true
+			} else if isPointerInside {
+				isPointerInside = false
+				if state.isPairingRequest { return }
+				if state.isMusicPlayingMode {
+					withAnimation(.spring(response: 0.3, dampingFraction: 0.65, blendDuration: 0)) {
+						state.isSuccess = false
+						state.isReceived = false
+						state.activeTab = 1
+					}
+				} else if !state.isSuccess && !state.isReceived {
+					collapseNotch()
+				}
+			}
+		}
+	}
+
+	private func currentVisibleNotchRect(on screen: NSScreen) -> NSRect {
+		let state = NotchDropState.shared
+		let isMusicCompact = state.activeTab == 1 && !state.isPairingRequest && !state.isReceived
+		let w: CGFloat = (isMusicCompact ? 360 : 560) + 12
+		let h: CGFloat = (isMusicCompact ? 152 : 148) + 8
+		return NSRect(
+			x: screen.frame.midX - (w / 2),
+			y: screen.frame.maxY - h,
+			width: w,
+			height: h
+		)
+	}
+
 	private func collapseNotch() {
 		guard let panel = panel else { return }
 		collapseWorkItem?.cancel()
 		collapseWorkItem = nil
+		lastCollapseTime = Date()
+		isPointerInside = false
 
 		let collapseBlock = {
 			withAnimation(.spring(response: 0.3, dampingFraction: 0.65, blendDuration: 0)) {
@@ -589,10 +798,16 @@ final class AirLinkNotchDropManager: NSObject {
 		}
 	}
 
+	private func isMouseCurrentlyInsidePanel() -> Bool {
+		guard let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
+		return currentVisibleNotchRect(on: screen).contains(NSEvent.mouseLocation)
+	}
+
 	func triggerSentFeedback(title: String = "Sent to Android", subtitle: String? = nil) {
 		DispatchQueue.main.async { [weak self] in
 			guard let self = self, let panel = self.panel else { return }
 			self.collapseWorkItem?.cancel()
+			self.feedbackWorkItem?.cancel()
 
 			NotchDropState.shared.feedbackTitle = title
 			NotchDropState.shared.feedbackSubtitle = subtitle
@@ -606,10 +821,39 @@ final class AirLinkNotchDropManager: NSObject {
 
 			let item = DispatchWorkItem { [weak self] in
 				guard let self = self else { return }
+				if NotchDropState.shared.isMusicPlayingMode || self.isMouseCurrentlyInsidePanel() {
+					withAnimation(.spring(response: 0.3, dampingFraction: 0.65, blendDuration: 0)) {
+						NotchDropState.shared.isSuccess = false
+						if NotchDropState.shared.isMusicPlayingMode && !self.isMouseCurrentlyInsidePanel() {
+							NotchDropState.shared.activeTab = 1
+						}
+					}
+				} else {
+					self.collapseNotch()
+				}
+			}
+			self.feedbackWorkItem = item
+			DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: item)
+		}
+	}
+
+	func updateMusicPlaybackState(isPlaying: Bool) {
+		DispatchQueue.main.async { [weak self] in
+			guard let self = self, let panel = self.panel else { return }
+			let shouldShowMusic = AirLinkModel.shared.isMacAudioEnabled
+			NotchDropState.shared.isMusicPlayingMode = shouldShowMusic
+
+			if shouldShowMusic {
+				self.collapseWorkItem?.cancel()
+				self.collapseWorkItem = nil
+				self.updateFrame(panel: panel, width: self.expandedWidth, height: self.expandedHeight)
+				withAnimation(.spring(response: 0.3, dampingFraction: 0.65, blendDuration: 0)) {
+					NotchDropState.shared.activeTab = 1
+					NotchDropState.shared.isExpanded = true
+				}
+			} else if !self.isMouseCurrentlyInsidePanel() && !NotchDropState.shared.isSuccess && !NotchDropState.shared.isReceived && !NotchDropState.shared.isPairingRequest {
 				self.collapseNotch()
 			}
-			self.collapseWorkItem = item
-			DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
 		}
 	}
 
@@ -617,6 +861,7 @@ final class AirLinkNotchDropManager: NSObject {
 		DispatchQueue.main.async { [weak self] in
 			guard let self = self, let panel = self.panel else { return }
 			self.collapseWorkItem?.cancel()
+			self.feedbackWorkItem?.cancel()
 
 			NotchDropState.shared.feedbackTitle = title
 			NotchDropState.shared.feedbackSubtitle = subtitle
@@ -630,10 +875,19 @@ final class AirLinkNotchDropManager: NSObject {
 
 			let item = DispatchWorkItem { [weak self] in
 				guard let self = self else { return }
-				self.collapseNotch()
+				if NotchDropState.shared.isMusicPlayingMode || self.isMouseCurrentlyInsidePanel() {
+					withAnimation(.spring(response: 0.3, dampingFraction: 0.65, blendDuration: 0)) {
+						NotchDropState.shared.isReceived = false
+						if NotchDropState.shared.isMusicPlayingMode && !self.isMouseCurrentlyInsidePanel() {
+							NotchDropState.shared.activeTab = 1
+						}
+					}
+				} else {
+					self.collapseNotch()
+				}
 			}
-			self.collapseWorkItem = item
-			DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+			self.feedbackWorkItem = item
+			DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: item)
 		}
 	}
 
