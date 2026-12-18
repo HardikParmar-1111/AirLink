@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.airlink.mobile.crypto.AirLinkAccountManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,7 +19,9 @@ data class DiscoveredDevice(
     val id: String,
     val name: String,
     val host: String,
-    val port: Int
+    val port: Int,
+    val isAccountMatch: Boolean = false,
+    val isOpenGuest: Boolean = false
 )
 
 /**
@@ -138,6 +141,11 @@ class AirLinkDiscoveryManager(private val context: Context) {
         }
     }
 
+    fun restartDiscovery() {
+        stopDiscovery()
+        mainHandler.postDelayed({ startDiscovery() }, 250L)
+    }
+
     @Synchronized
     private fun queueResolve(serviceInfo: NsdServiceInfo) {
         if (resolveQueue.none { it.serviceName == serviceInfo.serviceName }) {
@@ -168,17 +176,35 @@ class AirLinkDiscoveryManager(private val context: Context) {
                 val name = serviceInfo.serviceName ?: "Mac"
 
                 if (!hostIp.isNullOrEmpty() && port > 0) {
-                    val device = DiscoveredDevice(
-                        id = "${name}_${hostIp}_$port",
-                        name = name,
-                        host = hostIp,
-                        port = port
-                    )
-                    mainHandler.post {
-                        val current = _discoveredDevices.value.filterNot {
-                            it.name == name || (it.host == hostIp && it.port == port)
+                    val accountTag = try {
+                        serviceInfo.attributes["accountTag"]?.toString(Charsets.UTF_8)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val accountMatch = AirLinkAccountManager.isTagMatching(context, accountTag)
+                    val openGuest = try {
+                        serviceInfo.attributes["open"]?.toString(Charsets.UTF_8) == "1"
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    // Strict Room Isolation: only show Macs matching our AirLink Account or in 60s Guest Window
+                    if (accountMatch || openGuest) {
+                        val device = DiscoveredDevice(
+                            id = "${name}_${hostIp}_$port",
+                            name = name,
+                            host = hostIp,
+                            port = port,
+                            isAccountMatch = accountMatch,
+                            isOpenGuest = openGuest
+                        )
+                        mainHandler.post {
+                            val current = _discoveredDevices.value.filterNot {
+                                it.name == name || (it.host == hostIp && it.port == port)
+                            }
+                            _discoveredDevices.value = current + device
                         }
-                        _discoveredDevices.value = current + device
+                    } else {
+                        Log.d(TAG, "Room isolation: hiding '$name' (not signed into same AirLink Account)")
                     }
                 }
 
