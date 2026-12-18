@@ -16,7 +16,7 @@
   <img src="assets/banner.png" alt="AirLink Hero Banner" width="850" style="max-width: 100%; border-radius: 16px; box-shadow: 0 20px 50px rgba(0,0,0,0.3);" />
 
   <p align="center">
-    <strong>AirLink</strong> brings true Apple-native Continuity to Android and macOS. Experience real-time screen streaming, interactive touch injection, cross-platform clipboard synchronization, Notch Drop file transfers, and remote incoming call handling with instant SMS Quick Reply—all over your private, encrypted local network.
+    <strong>AirLink</strong> brings true Continuity to Android and macOS. Experience Universal Control edge cursor, pure-black MacBook Notch Drop &amp; Music Notch with live artwork, Phone Audio → Mac Speakers, Continuity Camera, real-time screen mirroring, two-way clipboard &amp; link handoff, and biometric-locked local encryption—all over your private local network.
   </p>
 
   <p align="center">
@@ -55,7 +55,7 @@
 
 ## 💡 Overview
 
-AirLink eliminates the barrier between Google's Android and Apple's macOS ecosystem without relying on cloud relays, third-party subscriptions, or proprietary locks. Operating entirely over your local Wi-Fi subnet with zero telemetry, AirLink provides a unified workstation experience: stream your phone display at native responsiveness, control apps using your Mac trackpad, beam files through the MacBook notch, synchronize clipboards bidirectionally, and decline calls with automated SMS replies right from macOS notifications.
+AirLink eliminates the barrier between Android and macOS without relying on cloud relays, third-party subscriptions, or proprietary locks. Operating entirely over your local Wi-Fi subnet with zero telemetry and mandatory biometric-backed AirLink Account pairing, AirLink provides a unified workstation experience: push your Mac cursor off the edge onto your phone, stream phone audio to Mac speakers, use your phone as a wireless Continuity Camera, beam files through the MacBook notch into dedicated <code>AirLink</code> folders, sync text/images &amp; OTPs bidirectionally, and manage sessions from a live Security Log.
 
 ---
 
@@ -64,42 +64,42 @@ AirLink eliminates the barrier between Google's Android and Apple's macOS ecosys
 <table>
   <tr>
     <td width="50%">
-      <h3>📱 Real-Time Screen Mirroring</h3>
-      <p>High-fidelity, low-latency screen streaming from Android to macOS. Features custom binary JPEG frame streaming over WebSockets with responsive window scaling and native macOS rendering.</p>
+      <h3>🖱️ Universal Control (Both-Side Edge Cursor)</h3>
+      <p>Push your Mac cursor off the <strong>Left or Right edge</strong> of your screen straight onto your connected Android phone to click, drag, right-click Back, and scroll—or press <code>Esc</code> anytime to return.</p>
     </td>
     <td width="50%">
-      <h3>🖱️ Remote Trackpad & Gesture Control</h3>
-      <p>Directly control your Android device using your Mac's trackpad and keyboard. Native tap, swipe, and scroll gestures are translated into Android input events via an Accessibility Service.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <h3>📞 Call Quick Reply ("Decline & Text")</h3>
-      <p>Receive native macOS notification banners when your phone rings. Click <strong>Decline & Text</strong> to silently reject the call on Android via <code>TelecomManager</code> and immediately dispatch an automated SMS reply.</p>
-    </td>
-    <td width="50%">
-      <h3>📋 Universal Clipboard Sync</h3>
-      <p>Copy text, URLs, or code on Android and paste instantly on Mac—or vice versa. Continuous monitoring keeps both system clipboards in lockstep with zero manual steps.</p>
+      <h3>🛸 Dynamic Notch &amp; Music Notch</h3>
+      <p>Hardware-matched pure-black MacBook notch with instant drag-and-drop beaming, notification banners, and a dedicated <strong>Music Notch</strong> showing real phone album/video artwork and playback controls.</p>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <h3>🛸 Notch Drop Zone & Instant File Beaming</h3>
-      <p>Drag any file onto your MacBook's notch or menu bar icon to wirelessly beam it straight to your Android phone's storage with visual haptic feedback.</p>
+      <h3>🔊 Mac Audio &amp; Continuity Camera</h3>
+      <p>Stream phone media audio directly to your Mac speakers (<code>44.1 kHz PCM</code>), or use your Android phone wirelessly as a Mac webcam with explicit Allow/Decline confirmation.</p>
     </td>
     <td width="50%">
-      <h3>🔒 Hardened AES-256-GCM Cryptography</h3>
-      <p>Zero plaintext on the wire. Screen frames, control gestures, call notifications, and telemetry payloads are signed and encrypted with 256-bit symmetric keys, 12-byte IVs, and 128-bit authentication tags.</p>
+      <h3>📋 Two-Way Clipboard, OTP &amp; Link Handoff</h3>
+      <p>Sync text &amp; images bidirectionally, auto-copy incoming verification OTPs to Mac, and beam active Safari/Chrome tabs or URLs between Mac and Android.</p>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <h3>🎨 Modern Jetpack Compose Experience</h3>
-      <p>A completely redesigned Android UI featuring an Apple-inspired radar scanning screen, frosted-glass paired dashboard widgets, and edge-to-edge system insets padding.</p>
+      <h3>📱 Screen Mirroring &amp; Call Quick Reply</h3>
+      <p>Low-latency 60 FPS Android screen mirroring with touch injection, Find My Phone full-volume ring, and incoming call alerts with automated SMS Quick Reply.</p>
     </td>
     <td width="50%">
-      <h3>🔋 Real-Time Device Telemetry</h3>
-      <p>Monitor your phone's battery percentage, charging state, and connectivity status directly from the macOS Menu Bar and Notch Drop overlay.</p>
+      <h3>📁 Dedicated AirLink Save Folder</h3>
+      <p>Every received file saves neatly to <code>~/Downloads/AirLink</code> (customizable from the Mac menu bar) on macOS and <code>Downloads/AirLink</code> on Android.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <h3>🔐 AirLink Account, Biometrics &amp; Security Log</h3>
+      <p>Mandatory local AirLink Account (PBKDF2-HMAC-SHA256) locked with Touch ID / Android Biometrics, automatic same-account discovery, 60-second Guest Window, AES-256-GCM encryption, and a live Session &amp; Security Log.</p>
+    </td>
+    <td width="50%">
+      <h3>🎨 Modern Jetpack Compose &amp; Native SwiftUI</h3>
+      <p>Clean Apple-style Android dashboard with foreground connection persistence, paired with a lightweight native SwiftUI macOS menu bar &amp; notch companion.</p>
     </td>
   </tr>
 </table>
@@ -168,19 +168,20 @@ Get up and running in under two minutes:
 
 1. Download `AirLink.app` from the **[Latest Release](https://github.com/HardikParmar-1111/AirLink/releases)**.
 2. Move **AirLink.app** to your `/Applications` folder.
-3. Launch **AirLink**. The menu bar icon will appear and listen on local port `8080`.
+3. Launch **AirLink**, create/sign in to your **AirLink Account** with **Touch ID**, and allow **Accessibility** in **System Settings → Privacy & Security** for Universal Control edge cursor.
    > **Note on Gatekeeper:** If macOS displays an *unidentified developer* warning:
    > - Right-click **AirLink.app** and select **Open**.
    > - Confirm by clicking **Open** in the dialog (or allow in **System Settings** → **Privacy & Security**).
 
 ### 2. Android Client
 
-1. Download `AirLink-Android-v1.0.apk` from the **[Releases](https://github.com/HardikParmar-1111/AirLink/releases)** page onto your Android device.
-2. Install the APK and grant permissions when requested:
-   - **Screen Recording (MediaProjection)**: Required for screen mirroring.
-   - **Accessibility Service**: Required to synthesize taps, scrolls, and swipes from your Mac trackpad.
-   - **Phone & SMS (Optional for Quick Reply)**: Required to detect incoming calls and send automated SMS replies when declined from Mac.
-3. Open AirLink; your Mac will be automatically detected on the local network. Tap **Pair** to connect.
+1. Download the latest APK from the **[Releases](https://github.com/HardikParmar-1111/AirLink/releases)** page onto your Android device.
+2. Install the APK, create/sign in with the same **AirLink Account** &amp; Biometrics, and grant permissions when requested:
+   - **Accessibility Service**: Required for Universal Control cursor overlay and touch/scroll gestures.
+   - **Notification Access**: Required for Notification Mirroring, OTP Auto-Copy, and Music Notch sync.
+   - **Screen Recording / Audio (`MediaProjection`)**: Required for Screen Mirroring and Mac Audio streaming.
+   - **Camera / Phone & SMS (Optional)**: Required for Continuity Camera and Call Quick Reply.
+3. Both devices discover each other automatically over local Wi-Fi mDNS (no QR codes needed). For another person's device, open a 60-second Guest Window from Mac.
 
 ### 3. Web Showcase & Landing Page
 
