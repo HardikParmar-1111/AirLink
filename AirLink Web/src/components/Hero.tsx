@@ -39,7 +39,7 @@ export default function Hero() {
         transition={{ duration: 0.7, delay: 0.15, ease: [0.16, 1, 0.3, 1] }}
         className="mt-5 max-w-2xl text-base sm:text-lg text-zinc-600 dark:text-zinc-400 font-normal leading-relaxed"
       >
-        Experience high-FPS screen mirroring, universal clipboard, and full touch control—entirely over your local network.
+        Experience Universal Control edge cursor, live MacBook Notch Drop & Music Notch, Continuity Camera, universal clipboard, and encrypted file beaming—entirely over your local network.
       </motion.p>
 
       {/* 4 Pill Buttons in a Row - Exact Glance Style */}

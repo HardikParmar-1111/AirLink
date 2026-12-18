@@ -16,10 +16,10 @@ export default function SpecsTable() {
     {
       category: "Input & Continuity",
       details: [
-        { label: "Touch Injection", value: "Android AccessibilityService (60 Hz polling)" },
-        { label: "Trackpad Gestures", value: "Pinch zoom, two-finger momentum scroll, right-click context" },
-        { label: "Clipboard Sync", value: "Bidirectional zero-click sync (< 4 ms latency)" },
-        { label: "Telemetry HUD", value: "MacBook notch drop + Menu bar battery & signal monitor" },
+        { label: "Touch & Edge Cursor", value: "Universal Control (Left/Right Edge Handoff) + 60 Hz Accessibility" },
+        { label: "Notch & Audio", value: "MacBook Notch Drop + Music Notch (Artwork) + 44.1 kHz Mac Audio" },
+        { label: "Clipboard & Links", value: "Two-Way Text/Image Clipboard + OTP Auto-Copy + Two-Way Link Handoff" },
+        { label: "Camera & Storage", value: "Continuity Camera (Explicit Allow) + Dedicated AirLink Save Folder" },
       ],
     },
     {

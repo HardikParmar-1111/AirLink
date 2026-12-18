@@ -17,12 +17,12 @@ export default function FAQSection() {
       a: "AirLink achieves sub-25ms glass-to-glass latency by piping optimized binary JPEG frame payloads directly over high-speed local WebSockets without slow video container handshakes or cloud relay bottlenecks.",
     },
     {
-      q: "Do I need USB cables or ADB debugging enabled every time?",
-      a: "No! After standard initial setup (granting Screen Projection and Accessibility permissions on Android), AirLink connects completely wirelessly via Bonjour / mDNS zero-configuration discovery every time you open the apps.",
+      q: "Do I need USB cables, QR codes, or ADB debugging?",
+      a: "No! Sign into the same private AirLink Account with Touch ID / Biometrics on both devices and they discover each other automatically via local mDNS—no QR scanning or USB cables needed. For another person's device, open a temporary 60-second Guest Window from Mac.",
     },
     {
-      q: "How does the remote trackpad and touch injection work?",
-      a: "The macOS AirLink window captures cursor positions, clicks, and multi-touch trackpad scroll events, maps their normalized coordinates (0.0 to 1.0), and sends them over WebSocket to the Android Accessibility Service which injects native MotionEvents at 60 Hz.",
+      q: "How does Universal Control edge cursor work between Mac and Android?",
+      a: "Push your Mac cursor past the Left or Right edge of your Mac display and it glides onto your connected Android phone screen with left-click taps, right-click Back, and trackpad scrolling—or press Esc anytime to return to Mac.",
     },
     {
       q: "Is AirLink completely free and open source?",

@@ -7,8 +7,8 @@ export default function SecuritySection() {
   const securityPillars = [
     {
       icon: ServerOff,
-      title: "100% Local Network",
-      desc: "Packets never leave your local Wi-Fi router. There is zero external cloud relay, zero SaaS subscriptions, and zero tracking.",
+      title: "AirLink Account & Biometrics",
+      desc: "Both Mac and Android require a private AirLink Account (PBKDF2-HMAC-SHA256) locked with Touch ID or Android Biometrics. Same-account devices auto-discover, while strangers require an explicit 60-second Guest Window.",
       color: "text-blue-500",
       bg: "bg-blue-500/10",
     },
@@ -28,8 +28,8 @@ export default function SecuritySection() {
     },
     {
       icon: EyeOff,
-      title: "Zero Analytics or Telemetry",
-      desc: "No Google Analytics, no Firebase Crashlytics, no third-party SDKs. Your screen content and keystrokes belong only to you.",
+      title: "Zero Telemetry & Live Audit Log",
+      desc: "No Google Analytics, no Firebase, no third-party cloud relays. Inspect every connected session and blocked attempt in the Mac menu bar Security Log with one-tap Disconnect All.",
       color: "text-amber-500",
       bg: "bg-amber-500/10",
     },

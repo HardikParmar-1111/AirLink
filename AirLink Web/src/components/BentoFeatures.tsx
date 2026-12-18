@@ -120,10 +120,10 @@ export default function BentoFeatures() {
 
             <div className="text-center sm:text-left pt-2 border-t border-black/5 dark:border-white/5">
               <h3 className="text-base font-bold text-zinc-900 dark:text-white">
-                Menu Bar & Notch
+                Menu Bar &amp; Dynamic Notch
               </h3>
               <p className="mt-1 text-xs sm:text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                AirLink lives quietly in your Mac menu bar and utilizes the MacBook Notch to display incoming call alerts and phone telemetry without interrupting your workflow.
+                AirLink lives quietly in your Mac menu bar and transforms the MacBook Notch into a live drop zone, notification banner, and Music Notch with real phone artwork and Mac Audio playback.
               </p>
             </div>
           </motion.div>
@@ -134,53 +134,53 @@ export default function BentoFeatures() {
             whileHover={{ y: -3 }}
             className="p-8 sm:p-10 rounded-[2.2rem] bg-[#f4f4f7] dark:bg-zinc-900 border border-black/[0.03] dark:border-white/5 grid grid-cols-1 sm:grid-cols-3 gap-6 sm:gap-4 text-center transition-shadow hover:shadow-lg"
           >
-            {/* Pillar 1: Full Touch Control */}
+            {/* Pillar 1: Universal Control */}
             <div className="flex flex-col items-center gap-3">
               <div className="text-zinc-900 dark:text-white">
                 <MousePointer2 className="w-7 h-7 sm:w-8 sm:h-8 stroke-[2.2]" />
               </div>
               <div className="space-y-1">
                 <span className="text-xs sm:text-sm font-bold text-zinc-900 dark:text-white block leading-tight">
-                  Full Touch
+                  Universal
                   <br />
                   Control
                 </span>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-tight">
-                  Click, swipe, and type on your phone directly from your Mac trackpad.
+                  Move your Mac cursor off the Left or Right edge onto your phone to click &amp; scroll.
                 </p>
               </div>
             </div>
 
-            {/* Pillar 2: Universal Clipboard */}
+            {/* Pillar 2: Clipboard & Handoff */}
             <div className="flex flex-col items-center gap-3">
               <div className="text-zinc-900 dark:text-white">
                 <Copy className="w-7 h-7 sm:w-8 sm:h-8 stroke-[2.2]" />
               </div>
               <div className="space-y-1">
                 <span className="text-xs sm:text-sm font-bold text-zinc-900 dark:text-white block leading-tight">
-                  Universal
-                  <br />
                   Clipboard
+                  <br />
+                  &amp; Links
                 </span>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-tight">
-                  Text copied on your Mac is pasted instantly on your Android phone.
+                  Two-way text &amp; image clipboard, OTP auto-copy, and Two-Way Link Handoff.
                 </p>
               </div>
             </div>
 
-            {/* Pillar 3: Binary WebSocket Stream */}
+            {/* Pillar 3: Mac Audio & Camera */}
             <div className="flex flex-col items-center gap-3">
               <div className="text-zinc-900 dark:text-white">
                 <Zap className="w-7 h-7 sm:w-8 sm:h-8 fill-zinc-900 dark:fill-white stroke-none" />
               </div>
               <div className="space-y-1">
                 <span className="text-xs sm:text-sm font-bold text-zinc-900 dark:text-white block leading-tight">
-                  Binary WebSocket
+                  Mac Audio
                   <br />
-                  Stream
+                  &amp; Camera
                 </span>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-tight">
-                  Custom ultra-fast local network tech for true zero-latency mirroring.
+                  Stream phone audio to Mac speakers, Music Notch artwork, and Continuity Camera.
                 </p>
               </div>
             </div>
@@ -287,7 +287,7 @@ export default function BentoFeatures() {
               </div>
               <div className="col-span-2 space-y-2 text-[10px]">
                 <div className="flex items-center justify-between">
-                  <span>Launch at login</span>
+                  <span>Biometric Account</span>
                   <span className="w-6 h-3.5 rounded-full bg-blue-600 inline-block" />
                 </div>
                 <div className="flex items-center justify-between">
@@ -295,7 +295,7 @@ export default function BentoFeatures() {
                   <span className="w-6 h-3.5 rounded-full bg-blue-600 inline-block" />
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>Notch Alert Drop</span>
+                  <span>AirLink Save Folder</span>
                   <span className="w-6 h-3.5 rounded-full bg-blue-600 inline-block" />
                 </div>
               </div>
@@ -318,19 +318,19 @@ export default function BentoFeatures() {
               Zero Cloud Privacy
             </h3>
             <p className="text-xs sm:text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-              All screen streaming packets, touch gestures, and clipboard snippets are strictly encrypted with <strong className="text-zinc-900 dark:text-white">hardware AES-256-GCM</strong> and never leave your local Wi-Fi router.
+              Protected by mandatory <strong className="text-zinc-900 dark:text-white">AirLink Account + Biometric</strong> pairing, 60-second guest isolation, and <strong className="text-zinc-900 dark:text-white">hardware AES-256-GCM</strong> encryption—zero packets ever leave your local Wi-Fi.
             </p>
             <p className="text-xs sm:text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-              No cloud servers, no intermediate relays, and zero telemetry data collected.
+              Includes a live Session &amp; Security Log in your Mac menu bar with one-tap Disconnect All.
             </p>
           </div>
 
           {/* Privacy Security Indicators */}
           <div className="space-y-2.5">
             {[
-              { label: "Local Wi-Fi Encryption", status: "AES-256-GCM Authenticated", color: "bg-emerald-500" },
+              { label: "Local Wi-Fi Encryption", status: "AES-256-GCM + Biometric Auth", color: "bg-emerald-500" },
               { label: "External Cloud Relays", status: "0 KB Transmitted (Blocked)", color: "bg-emerald-500" },
-              { label: "Telemetry & Tracking", status: "None (Zero Analytics SDKs)", color: "bg-emerald-500" },
+              { label: "Session & Security Log", status: "Real-Time Audit + 0 Telemetry", color: "bg-emerald-500" },
             ].map((item) => (
               <div
                 key={item.label}
